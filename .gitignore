@@ -1,0 +1,32 @@
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Persisted Colab credentials, SSH keys, and runtime state
+data/
+*.key
+*.pem
+id_ed25519*
+keyring_pass.cfg
+sessions.json
+panel_state.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

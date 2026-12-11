@@ -1,0 +1,33 @@
+services:
+  colab-qwen4-panel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: colab-qwen4-panel:local
+    container_name: colab-qwen4-panel
+    restart: unless-stopped
+    ports:
+      # 管理后台独立端口（Vue 3 控制台 + /api/admin/*）
+      - "${ADMIN_PORT:-18091}:8091"
+      # OpenAI 兼容推理 API 独立端口（仅 /v1/* 与 /health，零管理接口）
+      - "${API_PORT:-18092}:8092"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      GATEWAY_API_KEY: "${GATEWAY_API_KEY:-}"
+      DEFAULT_SESSION: "${DEFAULT_SESSION:-qwen4}"
+      DEFAULT_GPU: "${DEFAULT_GPU:-L4}"
+      ADMIN_PORT_DISPLAY: "${ADMIN_PORT:-18091}"
+      API_PORT_DISPLAY: "${API_PORT:-18092}"
+      # Optional explicit outbound proxy (prevents accidentally inheriting host 127.0.0.1 proxy)
+      # Example: http://host.docker.internal:<proxy_port>
+      HTTP_PROXY: "${COLAB_HTTP_PROXY:-}"
+      HTTPS_PROXY: "${COLAB_HTTPS_PROXY:-}"
+      ALL_PROXY: "${COLAB_ALL_PROXY:-}"
+      NO_PROXY: "${COLAB_NO_PROXY:-localhost,127.0.0.1}"
+    volumes:
+      - colab_qwen4_data:/data
+
+volumes:
+  colab_qwen4_data:

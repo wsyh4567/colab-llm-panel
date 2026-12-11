@@ -1,0 +1,210 @@
+export interface GpuPreset {
+  label: string
+  vram_gb: number
+  est_cu_hr: number
+  recommended_quant: string
+  recommended_ctx: number
+  recommended_ncmoe: number
+  recommended_ngram_gpu: boolean
+  note: string
+}
+
+export interface GpuAvailability {
+  available: boolean
+  reason: string
+}
+
+export interface QuantOption {
+  id: string
+  label: string
+  size: string
+}
+
+export interface ModelPreset {
+  repo: string
+  label: string
+  group: string
+  min_gpu: string
+  tag: string
+}
+
+export interface CtxPreset {
+  value: string
+  label: string
+}
+
+export interface SessionDetail {
+  name: string
+  endpoint: string
+  hardware: string
+  shape: string
+  variant: string
+}
+
+export interface DeployConfig {
+  session: string
+  gpu: string
+  hf_repo: string
+  quant: string
+  ctx_size: string
+  n_cpu_moe: string
+  ngram_on_gpu: string
+  thinking: string
+  enable_vision: boolean
+  enable_mtp: boolean
+  api_key: string
+  hf_token: string
+  idle_stop_minutes: number
+}
+
+export interface RuntimeState {
+  authenticated: boolean
+  oauth_pending: boolean
+  oauth_url: string
+  cu_balance: number | null
+  cu_rate: number | null
+  active_assignments: number
+  sessions: string[]
+  sessions_detail: SessionDetail[]
+  active_gpu: string
+  gpu_availability: Record<string, GpuAvailability>
+  gpu_checked_at: string
+  phase: string
+  service_accepting_traffic: boolean
+  tunnel_connected: boolean
+  remote_healthy: boolean
+  last_error: string
+  deploy_summary: Record<string, any>
+  total_api_requests: number
+  last_api_activity_ts: number
+  updated_at: string
+}
+
+export interface PanelSnapshot {
+  state: RuntimeState
+  config: DeployConfig
+  idle_remaining_seconds: number | null
+  presets: {
+    gpus: Record<string, GpuPreset>
+    quants: QuantOption[]
+    models: ModelPreset[]
+    ctx_sizes: CtxPreset[]
+  }
+  ports: {
+    admin_port: number
+    api_port: number
+  }
+}
+
+export interface RemoteTelemetry {
+  session: string
+  gpu: {
+    name?: string
+    vram_used_mb?: number
+    vram_total_mb?: number
+    util_pct?: number
+    temp_c?: number
+  }
+  disk: string
+  cached_models: string[]
+  llama_log_tail: string
+  fetched_at: string
+}
+
+export interface HfInspectResult {
+  repo: string
+  count: number
+  files: Array<{ path: string; size_gb: number }>
+}
+
+export interface LogEntry {
+  ts: string
+  level: string
+  msg: string
+}
+
+const TOKEN_STORAGE_KEY = 'colab_qwen4_admin_token'
+
+export function getSavedAdminToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+}
+
+export function setSavedAdminToken(token: string): void {
+  if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token)
+  else localStorage.removeItem(TOKEN_STORAGE_KEY)
+}
+
+export function buildAuthHeaders(extra: Record<string, string> = {}): Headers {
+  const headers = new Headers(extra)
+  const token = getSavedAdminToken()
+  if (token) {
+    headers.set('X-Admin-Token', token)
+  }
+  return headers
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = buildAuthHeaders()
+  if (init.headers) {
+    new Headers(init.headers).forEach((v, k) => headers.set(k, v))
+  }
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  const res = await fetch(path, { ...init, headers })
+  const text = await res.text()
+  let data: any = {}
+  try {
+    data = text ? JSON.parse(text) : {}
+  } catch {
+    data = { detail: text }
+  }
+  if (!res.ok) {
+    const err = new Error(data.detail || `HTTP ${res.status}`) as Error & { status?: number }
+    err.status = res.status
+    throw err
+  }
+  return data as T
+}
+
+export const api = {
+  authMode: () => request<{ admin_token_required: boolean }>('/api/admin/auth-mode'),
+  status: (refresh = false) => request<PanelSnapshot>(`/api/admin/status?refresh=${refresh}`),
+  checkGpus: () => request<PanelSnapshot>('/api/admin/gpus/check', { method: 'POST' }),
+  oauthStart: () => request<{ oauth_url: string }>('/api/admin/colab/oauth/start', { method: 'POST' }),
+  oauthSubmit: (code: string) =>
+    request<PanelSnapshot>('/api/admin/colab/oauth/submit', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  logout: () => request<PanelSnapshot>('/api/admin/colab/logout', { method: 'POST' }),
+  saveConfig: (config: Partial<DeployConfig>) =>
+    request<PanelSnapshot>('/api/admin/config', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  deploy: (config: Partial<DeployConfig>, recreate_vm = false) =>
+    request<{ started: boolean; phase: string }>('/api/admin/service/deploy', {
+      method: 'POST',
+      body: JSON.stringify({ config, recreate_vm }),
+    }),
+  startService: () => request<{ started: boolean; phase: string }>('/api/admin/service/start', { method: 'POST' }),
+  pauseService: (stop_remote_server = false) =>
+    request<PanelSnapshot>('/api/admin/service/pause', {
+      method: 'POST',
+      body: JSON.stringify({ stop_remote_server }),
+    }),
+  stopService: () => request<PanelSnapshot>('/api/admin/service/stop', { method: 'POST' }),
+  stopAllSessions: () => request<PanelSnapshot>('/api/admin/sessions/stop-all', { method: 'POST' }),
+  reconnectTunnel: () => request<PanelSnapshot>('/api/admin/tunnel/reconnect', { method: 'POST' }),
+  remoteTelemetry: () => request<RemoteTelemetry>('/api/admin/remote/telemetry'),
+  inspectHfRepo: (repo: string) =>
+    request<HfInspectResult>(`/api/admin/hf/inspect?repo=${encodeURIComponent(repo)}`),
+  logStreamUrl: () => {
+    const token = getSavedAdminToken()
+    return token
+      ? `/api/admin/logs/stream?token=${encodeURIComponent(token)}`
+      : '/api/admin/logs/stream'
+  },
+}

@@ -1,0 +1,156 @@
+import { computed, reactive, ref } from 'vue'
+import {
+  api,
+  getSavedAdminToken,
+  setSavedAdminToken,
+  type DeployConfig,
+  type LogEntry,
+  type PanelSnapshot,
+} from './api'
+
+const THEME_KEY = 'colab_qwen4_theme_mode'
+
+const prefersDark =
+  typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
+
+export const isDark = ref<boolean>(
+  localStorage.getItem(THEME_KEY) ? localStorage.getItem(THEME_KEY) === 'dark' : prefersDark
+)
+
+export function toggleTheme() {
+  isDark.value = !isDark.value
+  localStorage.setItem(THEME_KEY, isDark.value ? 'dark' : 'light')
+  document.documentElement.style.colorScheme = isDark.value ? 'dark' : 'light'
+}
+
+export const loading = ref(true)
+export const busy = ref(false)
+export const needsAdminToken = ref(false)
+export const snapshot = ref<PanelSnapshot | null>(null)
+export const logs = ref<LogEntry[]>([])
+export const oauthUrl = ref('')
+
+export const form = reactive<DeployConfig>({
+  session: 'qwen4',
+  gpu: 'L4',
+  hf_repo: 'OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF',
+  quant: 'auto',
+  ctx_size: 'auto',
+  n_cpu_moe: 'auto',
+  ngram_on_gpu: 'auto',
+  thinking: 'off',
+  enable_vision: false,
+  enable_mtp: true,
+  api_key: '',
+  hf_token: '',
+  idle_stop_minutes: 0,
+})
+
+let eventSource: EventSource | null = null
+let pollTimer: number | null = null
+
+export const state = computed(() => snapshot.value?.state)
+export const gpuPresets = computed(() => snapshot.value?.presets.gpus || {})
+export const quantOptions = computed(() => snapshot.value?.presets.quants || [])
+export const modelPresets = computed(() => snapshot.value?.presets.models || [])
+export const ctxPresets = computed(() => snapshot.value?.presets.ctx_sizes || [])
+
+export const apiBaseUrl = computed(() => {
+  const apiPort = snapshot.value?.ports.api_port || 18092
+  return `${window.location.protocol}//${window.location.hostname}:${apiPort}/v1`
+})
+
+export const phaseMeta = computed(() => {
+  const p = state.value?.phase || 'idle'
+  const map: Record<string, { label: string; type: 'success' | 'info' | 'warning' | 'error' | 'default' }> = {
+    idle: { label: '未启动', type: 'default' },
+    deploying: { label: '部署中', type: 'info' },
+    starting: { label: '启动中', type: 'info' },
+    running: { label: '运行中', type: 'success' },
+    paused: { label: '已暂停', type: 'warning' },
+    stopping: { label: '释放中', type: 'warning' },
+    stopped: { label: '已释放 (0 扣费)', type: 'default' },
+    error: { label: '异常', type: 'error' },
+  }
+  return map[p] || { label: p, type: 'default' }
+})
+
+export const isBusyPhase = computed(() =>
+  ['deploying', 'starting', 'stopping'].includes(state.value?.phase || '')
+)
+
+export function syncFormFromSnapshot(snap: PanelSnapshot) {
+  Object.assign(form, snap.config)
+  if (snap.state.oauth_pending && snap.state.oauth_url) {
+    oauthUrl.value = snap.state.oauth_url
+  }
+}
+
+export async function fetchStatus(refresh = false, syncConfig = false): Promise<void> {
+  try {
+    const snap = await api.status(refresh)
+    snapshot.value = snap
+    needsAdminToken.value = false
+    if (syncConfig) {
+      syncFormFromSnapshot(snap)
+    }
+  } catch (err: any) {
+    if (err.status === 401) {
+      needsAdminToken.value = true
+    } else {
+      throw err
+    }
+  }
+}
+
+export function connectLogStream() {
+  if (eventSource) {
+    eventSource.close()
+    eventSource = null
+  }
+  const es = new EventSource(api.logStreamUrl())
+  es.onmessage = (ev) => {
+    try {
+      const entry = JSON.parse(ev.data) as LogEntry
+      logs.value.push(entry)
+      if (logs.value.length > 800) {
+        logs.value.splice(0, logs.value.length - 800)
+      }
+    } catch {
+      // ignore
+    }
+  }
+  eventSource = es
+}
+
+export async function initStore() {
+  document.documentElement.style.colorScheme = isDark.value ? 'dark' : 'light'
+  try {
+    const mode = await api.authMode()
+    if (mode.admin_token_required && !getSavedAdminToken()) {
+      needsAdminToken.value = true
+    } else {
+      await fetchStatus(false, true)
+      if (!needsAdminToken.value) {
+        connectLogStream()
+      }
+    }
+  } finally {
+    loading.value = false
+  }
+  if (!pollTimer) {
+    pollTimer = window.setInterval(() => {
+      if (!needsAdminToken.value) {
+        fetchStatus(false, false).catch(() => {})
+      }
+    }, 5000)
+  }
+}
+
+export async function unlockWithToken(token: string) {
+  setSavedAdminToken(token.trim())
+  await fetchStatus(true, true)
+  if (!needsAdminToken.value) {
+    connectLogStream()
+  }
+}
