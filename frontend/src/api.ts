@@ -123,7 +123,7 @@ export interface LogEntry {
   msg: string
 }
 
-const TOKEN_STORAGE_KEY = 'colab_qwen4_admin_token'
+const TOKEN_STORAGE_KEY = 'colab_llm_admin_token'
 
 export function getSavedAdminToken(): string {
   return localStorage.getItem(TOKEN_STORAGE_KEY) || ''

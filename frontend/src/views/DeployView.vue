@@ -300,10 +300,10 @@ async function handleDeploy(recreateVm: boolean) {
           </n-form-item-gi>
 
           <n-form-item-gi label="Colab 会话名">
-            <n-input v-model:value="form.session" placeholder="qwen4" />
+            <n-input v-model:value="form.session" placeholder="colab-llm" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="量化档位（非 Qwen4 仓库自动回退匹配同位宽 GGUF）">
+          <n-form-item-gi label="量化档位（自动按仓库实际 GGUF 智能回退匹配）">
             <n-select v-model:value="form.quant" :options="quantSelectOptions" />
           </n-form-item-gi>
 

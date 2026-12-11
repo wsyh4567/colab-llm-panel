@@ -1,5 +1,5 @@
 """
-Core headless controller for Google Colab GPU + Qwen4 llama-server + SSH tunnel.
+Core headless controller for Google Colab GPU + llama.cpp (GGUF LLM) + SSH tunnel.
 Shared in-memory between the isolated Admin Console ASGI app and OpenAI Gateway ASGI app.
 """
 
@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_qwen4.py"
+REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
 STATE_FILE = DATA_DIR / "panel_state.json"
 
@@ -93,23 +93,23 @@ QUANT_OPTIONS = [
 
 MODEL_PRESETS = [
     {
-        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
-        "label": "Qwen4-35B-A3B 无审查 Heretic v2 (双分片)",
-        "group": "Qwen4 无审查 / 官方",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "label": "Qwen4-35B-A3B 官方原版 (Unsloth Dynamic)",
+        "group": "Qwen4 系列",
         "min_gpu": "T4 / 推荐 L4, G4",
         "tag": "默认推荐",
     },
     {
-        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "label": "Qwen4-35B-A3B 官方原版 (Unsloth Dynamic)",
-        "group": "Qwen4 无审查 / 官方",
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+        "label": "Qwen4-35B-A3B Heretic v2 无审查版 (双分片)",
+        "group": "Qwen4 系列",
         "min_gpu": "T4 / 推荐 L4, G4",
-        "tag": "官方原版",
+        "tag": "无审查",
     },
     {
         "repo": "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF",
-        "label": "Qwen4-35B-A3B Heretic 无审查 (单文件)",
-        "group": "Qwen4 无审查 / 官方",
+        "label": "Qwen4-35B-A3B Heretic 无审查版 (单文件)",
+        "group": "Qwen4 系列",
         "min_gpu": "推荐 A100, G4",
         "tag": "无审查",
     },
@@ -200,9 +200,9 @@ CTX_PRESETS = [
 
 @dataclass
 class DeployConfig:
-    session: str = "qwen4"
+    session: str = "colab-llm"
     gpu: str = "L4"
-    hf_repo: str = "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
+    hf_repo: str = "unsloth/Qwen4-35B-A3B-GGUF"
     quant: str = "auto"
     ctx_size: str = "auto"
     n_cpu_moe: str = "auto"
@@ -269,7 +269,7 @@ class ColabServiceController:
             except Exception:
                 pass
         return DeployConfig(
-            session=os.environ.get("DEFAULT_SESSION", "qwen4"),
+            session=os.environ.get("DEFAULT_SESSION", "colab-llm"),
             gpu=os.environ.get("DEFAULT_GPU", "L4"),
             api_key=os.environ.get("GATEWAY_API_KEY", ""),
         )
@@ -335,7 +335,7 @@ class ColabServiceController:
             if ssh_keygen:
                 import subprocess
                 subprocess.run(
-                    [ssh_keygen, "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "colab-qwen4-panel"],
+                    [ssh_keygen, "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "colab-llm-panel"],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -916,7 +916,7 @@ class ColabServiceController:
             "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu "
             "--format=csv,noheader,nounits 2>/dev/null || echo 'NO_GPU'; "
             "echo '---DISK---'; df -h /content | tail -n 1; "
-            "echo '---MODELS---'; ls -lh /content/models/qwen4/*.gguf 2>/dev/null || true; "
+            "echo '---MODELS---'; ls -lh /content/models/gguf/*.gguf /content/models/*/*.gguf 2>/dev/null || true; "
             "echo '---LOG---'; tail -n 80 /content/llama-server.log 2>/dev/null || echo 'No llama-server.log'"
         )
         proc = await asyncio.create_subprocess_exec(
@@ -966,7 +966,7 @@ class ColabServiceController:
         if not repo_id or "/" not in repo_id:
             raise ValueError("请输入有效的 Hugging Face 仓库名，格式为 owner/repo")
         url = f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true"
-        headers = {"User-Agent": "colab-qwen4-panel/2.0"}
+        headers = {"User-Agent": "colab-llm-panel/2.0"}
         if self.config.hf_token:
             headers["Authorization"] = f"Bearer {self.config.hf_token}"
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:

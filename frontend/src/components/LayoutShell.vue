@@ -89,7 +89,7 @@ onMounted(() => {
 <template>
   <!-- Admin Token Lock Screen -->
   <div v-if="needsAdminToken" class="lock-wrap">
-    <n-card title="Colab Qwen4 管理台鉴权" style="max-width: 420px; width: 100%">
+    <n-card title="Colab LLM Panel 管理台鉴权" style="max-width: 420px; width: 100%">
       <n-space vertical :size="14">
         <n-text depth="3">
           当前容器启用了 <code>ADMIN_TOKEN</code> 保护，请输入管理令牌解锁控制台。
@@ -128,8 +128,8 @@ onMounted(() => {
           <HardwareChipOutline />
         </n-icon>
         <div v-if="!collapsed" class="sider-brand-text">
-          <div class="sider-title">Colab Qwen4</div>
-          <div class="sider-sub">GPU Control Plane</div>
+          <div class="sider-title">Colab LLM Panel</div>
+          <div class="sider-sub">Headless GPU Control Plane</div>
         </div>
       </div>
 

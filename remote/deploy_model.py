@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Headless Colab GPU deployer & lifecycle helper for Qwen4-35B-A3B quantized uncensored GGUF via llama.cpp.
+Headless Colab GPU deployer & lifecycle helper for any GGUF LLM via llama.cpp.
 Executed remotely on a Colab VM via:
-    colab exec -s <session> --timeout 0 --env KEY=VAL -f remote/deploy_qwen4.py
+    colab exec -s <session> --timeout 0 --env KEY=VAL -f remote/deploy_model.py
 
 Supported ACTION values:
   - deploy      : Build/reuse llama-server, download/reuse GGUF, launch server, healthcheck & smoke test
@@ -25,9 +25,7 @@ import urllib.request
 from pathlib import Path
 
 ACTION = os.environ.get("ACTION", "deploy").strip().lower()
-HF_REPO = os.environ.get(
-    "HF_REPO", "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
-)
+HF_REPO = os.environ.get("HF_REPO", "unsloth/Qwen4-35B-A3B-GGUF")
 QUANT = os.environ.get("QUANT", "auto").strip()
 CTX_SIZE = os.environ.get("CTX_SIZE", "auto").strip()
 N_CPU_MOE = os.environ.get("N_CPU_MOE", "auto").strip()
@@ -37,12 +35,13 @@ ENABLE_VISION = os.environ.get("ENABLE_VISION", "0").strip() in ("1", "true", "y
 ENABLE_MTP = os.environ.get("ENABLE_MTP", "1").strip() in ("1", "true", "yes")
 PORT = int(os.environ.get("PORT", "18080"))
 API_KEY = os.environ.get("API_KEY", "").strip()
-MODEL_DIR = Path(os.environ.get("MODEL_DIR", "/content/models/qwen4"))
+MODEL_DIR = Path(os.environ.get("MODEL_DIR", "/content/models/gguf"))
 LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", "/content/llama.cpp"))
 LOG_FILE = Path("/content/llama-server.log")
 PID_FILE = Path("/content/llama-server.pid")
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip() or None
 
+# Known 2-shard mapping for OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF
 OS_SOFTWARE_QUANTS = {
     "GSQ-RCO-IQ2_S": (
         "Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
@@ -73,11 +72,11 @@ OS_SOFTWARE_QUANTS = {
         "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q8_K_XL-00002-of-00002.gguf",
     ),
 }
-MMPROJ_FILE = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+OS_SOFTWARE_MMPROJ = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 
 
 def log(msg: str) -> None:
-    print(f"[colab-qwen4] {msg}", flush=True)
+    print(f"[colab-llm] {msg}", flush=True)
 
 
 def run(cmd: list[str] | str, *, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -135,27 +134,22 @@ def detect_hardware() -> dict:
 def choose_profile(hw: dict) -> dict:
     vram = hw["vram_gb"]
     if vram >= 85:
-        # G4 (RTX PRO 6000 Blackwell 96GB): full Q8 + full n-gram resident in VRAM
         default_quant, default_ctx, default_ncmoe, cache_kv, lazy, default_ngram_gpu = (
             "UD-Q8_K_XL", 131072, 0, "q8_0", "off", True
         )
     elif vram >= 70:
-        # A100-80GB / H100-80GB
         default_quant, default_ctx, default_ncmoe, cache_kv, lazy, default_ngram_gpu = (
             "UD-Q8_K_XL", 65536, 0, "q8_0", "off", True
         )
     elif vram >= 36:
-        # A100-40GB
         default_quant, default_ctx, default_ncmoe, cache_kv, lazy, default_ngram_gpu = (
             "UD-Q4_K_XL", 65536, 0, "q8_0", "auto", False
         )
     elif vram >= 21:
-        # L4 (24GB VRAM): UD-IQ4_XS (19.11GB model + 10.73GB n-gram on CPU/mmap)
         default_quant, default_ctx, default_ncmoe, cache_kv, lazy, default_ngram_gpu = (
             "UD-IQ4_XS", 32768, 2, "q8_0", "auto", False
         )
     elif vram >= 14:
-        # T4 (16GB VRAM): UD-Q2_K_XL with MoE CPU offload
         default_quant, default_ctx, default_ncmoe, cache_kv, lazy, default_ngram_gpu = (
             "UD-Q2_K_XL", 16384, 14, "q4_0", "on", False
         )
@@ -196,7 +190,7 @@ def ensure_llama_server() -> Path:
     run("apt-get update -qq && apt-get install -y -qq cmake ninja-build ccache libcurl4-openssl-dev")
 
     if not LLAMA_DIR.exists():
-        log("Cloning latest ggml-org/llama.cpp (supports Qwen4 architecture)...")
+        log("Cloning latest ggml-org/llama.cpp...")
         run(["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(LLAMA_DIR)])
     else:
         run(["git", "-C", str(LLAMA_DIR), "pull", "--ff-only"], check=False)
@@ -244,7 +238,7 @@ def resolve_local_model(quant: str) -> tuple[Path | None, Path | None]:
         shard1, shard2 = OS_SOFTWARE_QUANTS[quant]
         p1, p2 = MODEL_DIR / shard1, MODEL_DIR / shard2
         if p1.exists() and p2.exists():
-            mm = (MODEL_DIR / MMPROJ_FILE) if (ENABLE_VISION and (MODEL_DIR / MMPROJ_FILE).exists()) else None
+            mm = (MODEL_DIR / OS_SOFTWARE_MMPROJ) if (ENABLE_VISION and (MODEL_DIR / OS_SOFTWARE_MMPROJ).exists()) else None
             return p1, mm
     return None, None
 
@@ -267,7 +261,7 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
         shard1, shard2 = OS_SOFTWARE_QUANTS[quant]
         files_to_get = [shard1, shard2]
         if ENABLE_VISION:
-            files_to_get.append(MMPROJ_FILE)
+            files_to_get.append(OS_SOFTWARE_MMPROJ)
         for fname in files_to_get:
             log(f"Downloading {HF_REPO}/{fname} -> {MODEL_DIR}")
             hf_hub_download(
@@ -278,11 +272,10 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
             )
         model_path = MODEL_DIR / shard1
         if ENABLE_VISION:
-            mmproj_local = MODEL_DIR / MMPROJ_FILE
+            mmproj_local = MODEL_DIR / OS_SOFTWARE_MMPROJ
         return model_path, mmproj_local
 
     all_files = list_repo_files(HF_REPO, token=HF_TOKEN)
-    # Filter out auxiliary files & archived v1/ subfolder
     model_files = [
         f for f in all_files
         if f.endswith(".gguf")
@@ -290,7 +283,6 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
         and not any(x in f.lower() for x in ("mmproj", "imatrix", "mtp-", "-lora", "denseonly"))
     ]
 
-    # Smart quantization fallback chain so any Unsloth/Bartowski/community GGUF repo matches cleanly
     fallback_map = {
         "UD-Q8_K_XL": ["UD-Q8_K_XL", "Q8_0", "UD-Q6_K_XL", "Q6_K"],
         "UD-Q5_K_XL": ["UD-Q5_K_XL", "Q5_K_M", "Q5_K_S", "UD-Q4_K_XL", "Q4_K_M"],
@@ -303,11 +295,8 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
     search_tiers = fallback_map.get(quant, [quant, "UD-Q4_K_XL", "Q4_K_M", "UD-IQ4_XS", "IQ4_XS"])
     matched: list[str] = []
     for tier in search_tiers:
-        # Prefer exact token boundary match inside filename
         hits = sorted(f for f in model_files if tier.lower() in f.lower())
         if hits:
-            # If multiple sub-variants share a substring (e.g. Q4_K_M vs Q4_K_M-00001), keep matching group
-            # Handle split shards (-00001-of-00002) by downloading all shards of the matched prefix
             first = hits[0]
             if "-00001-of-" in first:
                 prefix = first.split("-00001-of-")[0]
@@ -460,9 +449,9 @@ def wait_for_health(proc: subprocess.Popen, timeout_sec: int = 300) -> None:
 def smoke_test() -> None:
     url = f"http://127.0.0.1:{PORT}/v1/chat/completions"
     payload = {
-        "model": "qwen4",
-        "messages": [{"role": "user", "content": "用一句话自我介绍，并说明当前推理服务已就绪。"}],
-        "max_tokens": 128,
+        "model": "local-model",
+        "messages": [{"role": "user", "content": "Reply in one short sentence confirming the inference server is ready."}],
+        "max_tokens": 96,
     }
     headers = {"Content-Type": "application/json"}
     if API_KEY:

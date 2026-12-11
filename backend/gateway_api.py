@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from backend.controller import INTERNAL_TUNNEL_PORT, controller
 
 gateway_app = FastAPI(
-    title="Colab Qwen4 OpenAI API Gateway",
+    title="Colab LLM OpenAI API Gateway",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,

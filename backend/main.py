@@ -51,8 +51,8 @@ async def serve_both() -> None:
         except NotImplementedError:
             pass
 
-    print(f"[colab-qwen4] Admin Console listening on http://{admin_host}:{admin_port}", flush=True)
-    print(f"[colab-qwen4] OpenAI Gateway listening on http://{api_host}:{api_port}/v1", flush=True)
+    print(f"[colab-llm] Admin Console listening on http://{admin_host}:{admin_port}", flush=True)
+    print(f"[colab-llm] OpenAI Gateway listening on http://{api_host}:{api_port}/v1", flush=True)
 
     try:
         await asyncio.gather(admin_server.serve(), gateway_server.serve())

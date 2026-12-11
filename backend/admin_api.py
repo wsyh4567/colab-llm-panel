@@ -25,7 +25,7 @@ from backend.controller import INTERNAL_TUNNEL_PORT, PROJECT_ROOT, controller
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
-admin_app = FastAPI(title="Colab Qwen4 Admin Console")
+admin_app = FastAPI(title="Colab LLM Admin Console")
 
 
 def verify_admin(
@@ -211,7 +211,7 @@ async def test_chat(req: QuickChatRequest):
         )
     controller.mark_api_activity()
     payload: dict[str, Any] = {
-        "model": "qwen4",
+        "model": "local-model",
         "messages": [{"role": "user", "content": req.prompt}],
         "max_tokens": req.max_tokens,
     }
@@ -241,7 +241,7 @@ async def stream_chat(req: StreamChatRequest):
         )
     controller.mark_api_activity()
     payload: dict[str, Any] = {
-        "model": "qwen4",
+        "model": "local-model",
         "messages": req.messages,
         "max_tokens": max(64, min(req.max_tokens, 32768)),
         "stream": req.stream,

@@ -16,4 +16,4 @@ $quotedArgs = ($ForwardArgs | ForEach-Object {
     "'" + ($_ -replace "'", "'""'""'") + "'"
 }) -join " "
 
-& wsl @wslPrefix -- bash -lc "chmod +x '$wslDir/colab-qwen4.sh' && '$wslDir/colab-qwen4.sh' $quotedArgs"
+& wsl @wslPrefix -- bash -lc "chmod +x '$wslDir/colab-llm.sh' && '$wslDir/colab-llm.sh' $quotedArgs"

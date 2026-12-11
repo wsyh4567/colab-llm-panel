@@ -35,8 +35,8 @@ interface ChatSession {
   messages: ChatMessage[]
 }
 
-const STORAGE_KEY = 'colab_qwen4_chat_sessions_v2'
-const PARAMS_KEY = 'colab_qwen4_chat_params_v2'
+const STORAGE_KEY = 'colab_llm_chat_sessions_v2'
+const PARAMS_KEY = 'colab_llm_chat_params_v2'
 
 const route = useRoute()
 const router = useRouter()
@@ -420,7 +420,7 @@ onBeforeUnmount(() => {
       <!-- Chat Header -->
       <header class="chat-header">
         <n-space align="center" :size="8">
-          <n-text strong style="font-size: 15px">Qwen4 独立流式对话工作台</n-text>
+          <n-text strong style="font-size: 15px">独立流式对话工作台</n-text>
           <n-tag v-if="state" :type="phaseMeta.type" size="small" round>{{ phaseMeta.label }}</n-tag>
           <n-tag v-if="state?.active_gpu" type="info" size="small" round :bordered="false">
             GPU: {{ state.active_gpu }}

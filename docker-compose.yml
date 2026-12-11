@@ -1,22 +1,22 @@
 services:
-  colab-qwen4-panel:
+  colab-llm-panel:
     build:
       context: .
       dockerfile: Dockerfile
-    image: colab-qwen4-panel:local
-    container_name: colab-qwen4-panel
+    image: colab-llm-panel:local
+    container_name: colab-llm-panel
     restart: unless-stopped
     ports:
-      # 管理后台独立端口（Vue 3 控制台 + /api/admin/*）
+      # Dedicated Admin Console port (Vue 3 Naive UI + /api/admin/*)
       - "${ADMIN_PORT:-18091}:8091"
-      # OpenAI 兼容推理 API 独立端口（仅 /v1/* 与 /health，零管理接口）
+      # Isolated OpenAI-compatible API port (/v1/* and /health ONLY, zero admin routes)
       - "${API_PORT:-18092}:8092"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       GATEWAY_API_KEY: "${GATEWAY_API_KEY:-}"
-      DEFAULT_SESSION: "${DEFAULT_SESSION:-qwen4}"
+      DEFAULT_SESSION: "${DEFAULT_SESSION:-colab-llm}"
       DEFAULT_GPU: "${DEFAULT_GPU:-L4}"
       ADMIN_PORT_DISPLAY: "${ADMIN_PORT:-18091}"
       API_PORT_DISPLAY: "${API_PORT:-18092}"
@@ -27,7 +27,7 @@ services:
       ALL_PROXY: "${COLAB_ALL_PROXY:-}"
       NO_PROXY: "${COLAB_NO_PROXY:-localhost,127.0.0.1}"
     volumes:
-      - colab_qwen4_data:/data
+      - colab_llm_data:/data
 
 volumes:
-  colab_qwen4_data:
+  colab_llm_data:

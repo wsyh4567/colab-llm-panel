@@ -1,1 +1,1 @@
-# Colab Qwen4 Headless Control Plane & OpenAI Gateway
+# Colab LLM Headless Control Plane & OpenAI Gateway

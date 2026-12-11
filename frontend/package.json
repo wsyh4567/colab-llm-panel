@@ -1,5 +1,5 @@
 {
-  "name": "colab-qwen4-console",
+  "name": "colab-llm-console",
   "version": "2.0.0",
   "private": true,
   "type": "module",

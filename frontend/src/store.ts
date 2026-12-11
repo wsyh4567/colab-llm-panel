@@ -8,7 +8,7 @@ import {
   type PanelSnapshot,
 } from './api'
 
-const THEME_KEY = 'colab_qwen4_theme_mode'
+const THEME_KEY = 'colab_llm_theme_mode'
 
 const prefersDark =
   typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -31,9 +31,9 @@ export const logs = ref<LogEntry[]>([])
 export const oauthUrl = ref('')
 
 export const form = reactive<DeployConfig>({
-  session: 'qwen4',
+  session: 'colab-llm',
   gpu: 'L4',
-  hf_repo: 'OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF',
+  hf_repo: 'unsloth/Qwen4-35B-A3B-GGUF',
   quant: 'auto',
   ctx_size: 'auto',
   n_cpu_moe: 'auto',

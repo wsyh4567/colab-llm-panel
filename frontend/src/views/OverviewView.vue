@@ -60,7 +60,7 @@ const curlSnippet = computed(() => {
   return `curl ${apiBaseUrl.value}/chat/completions \\
   -H "Content-Type: application/json"${keyHeader} \\
   -d '{
-    "model": "qwen4",
+    "model": "local-model",
     "messages": [{"role": "user", "content": "你好，介绍一下你自己"}],
     "max_tokens": 1024
   }'`
@@ -75,7 +75,7 @@ client = OpenAI(
     api_key="${key}",
 )
 resp = client.chat.completions.create(
-    model="qwen4",
+    model="local-model",
     messages=[{"role": "user", "content": "你好"}],
     stream=True,
 )
@@ -469,7 +469,7 @@ async function copyText(val: string, label: string) {
               <span class="mono">{{ form.api_key || '任意填写（当前未设鉴权）' }}</span>
             </n-descriptions-item>
             <n-descriptions-item label="Model ID">
-              <span class="mono">qwen4（或拉取 /v1/models 自动获取）</span>
+              <span class="mono">local-model（或拉取 /v1/models 自动获取实际模型 ID）</span>
             </n-descriptions-item>
           </n-descriptions>
         </n-tab-pane>
