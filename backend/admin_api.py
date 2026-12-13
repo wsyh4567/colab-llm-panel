@@ -191,8 +191,11 @@ async def get_logs(limit: int = 200):
 @admin_app.get("/api/admin/logs/stream", dependencies=[Depends(verify_admin)])
 async def stream_logs():
     async def _gen():
-        async for entry in controller.subscribe_logs():
-            yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+        async for entry in controller.subscribe_logs(keepalive_interval=20.0):
+            if entry is None:
+                yield ": keepalive\n\n"
+            else:
+                yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0)
 
     return StreamingResponse(

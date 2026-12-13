@@ -27,6 +27,78 @@ STATE_FILE = DATA_DIR / "panel_state.json"
 INTERNAL_TUNNEL_PORT = int(os.environ.get("INTERNAL_TUNNEL_PORT", "18089"))
 REMOTE_LLAMA_PORT = int(os.environ.get("REMOTE_LLAMA_PORT", "18080"))
 
+_COLAB_LOG_LINE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3}\s+-\s+(?P<logger>[^\s]+)\s+-\s+(?P<lvl>[A-Z]+)\s+-\s+(?P<msg>.*)$"
+)
+_COLAB_HTTP_RESPONSE_RE = re.compile(r"^Response:\s+(\d{3})\b(.*)$")
+_COLAB_EXCEPTION_LINE_RE = re.compile(
+    r"^(?:requests\.exceptions\.\w+|urllib3\.exceptions\.\w+|ColabRequestError|TimeoutError|ConnectionError):"
+)
+
+
+def _parse_colab_log_line(raw_line: str) -> tuple[str, str] | None:
+    """Extract user-actionable Colab CLI retry/error/progress lines from ~/.config/colab-cli/colab.log."""
+    line = raw_line.strip()
+    if not line:
+        return None
+
+    m = _COLAB_LOG_LINE_RE.match(line)
+    if not m:
+        if _COLAB_EXCEPTION_LINE_RE.match(line):
+            return ("error", f"[colab-cli] {line}")
+        return None
+
+    lvl = m.group("lvl")
+    msg = m.group("msg").strip()
+    if not msg:
+        return None
+
+    if lvl in ("ERROR", "CRITICAL"):
+        return ("error", f"[colab-cli] {msg}")
+    if lvl == "WARNING":
+        return ("warn", f"[colab-cli] {msg}")
+
+    # Surface key HTTP milestones & failures normally hidden at DEBUG level in colab.log
+    if msg.startswith("Request: POST ") and "/tun/m/assign" in msg:
+        acc_m = re.search(r"[?&]accelerator=([A-Za-z0-9_-]+)", msg)
+        hint = f"GPU={acc_m.group(1)}" if acc_m else "runtime"
+        return ("info", f"[colab-cli] Requesting Colab runtime allocation ({hint})...")
+
+    resp_m = _COLAB_HTTP_RESPONSE_RE.match(msg)
+    if resp_m:
+        status = int(resp_m.group(1))
+        reason = resp_m.group(2).strip()
+        if status >= 400:
+            suffix = f" {reason}" if reason else ""
+            level = "error" if status >= 500 else "warn"
+            return (level, f"[colab-cli] Colab API returned HTTP {status}{suffix}")
+
+    return None
+
+
+def _classify_stream_level(line: str) -> str:
+    """Classify subprocess stdout/stderr line severity for the live log console."""
+    low = line.lower()
+    if any(
+        tok in low
+        for tok in (
+            "backend returned http",
+            "allocation refused",
+            "backend rejected",
+            "timed out",
+            "failed (exit",
+            "traceback (most recent call last)",
+            "runtimeerror:",
+            "error:",
+            "fatal:",
+            "[error]",
+        )
+    ):
+        return "error"
+    if any(tok in low for tok in ("warning:", "warn:", "[warn]", "retrying in", "--high-mem ignored")):
+        return "warn"
+    return "info"
+
 GPU_PRESETS: dict[str, dict[str, Any]] = {
     "L4": {
         "label": "NVIDIA L4 (24 GB)",
@@ -250,6 +322,7 @@ class ColabServiceController:
         self._op_lock = asyncio.Lock()
 
         self._oauth_proc: asyncio.subprocess.Process | None = None
+        self._active_proc: asyncio.subprocess.Process | None = None
         self._tunnel_proc: asyncio.subprocess.Process | None = None
         self._tunnel_task: asyncio.Task[None] | None = None
         self._deploy_task: asyncio.Task[None] | None = None
@@ -290,14 +363,23 @@ class ColabServiceController:
             except asyncio.QueueFull:
                 pass
 
-    async def subscribe_logs(self) -> AsyncIterator[dict[str, str]]:
+    async def subscribe_logs(
+        self, *, keepalive_interval: float | None = None
+    ) -> AsyncIterator[dict[str, str] | None]:
         q: asyncio.Queue[dict[str, str]] = asyncio.Queue(maxsize=200)
         self._subscribers.add(q)
         try:
             for item in list(self._logs):
                 yield item
             while True:
-                item = await q.get()
+                if keepalive_interval:
+                    try:
+                        item = await asyncio.wait_for(q.get(), timeout=keepalive_interval)
+                    except asyncio.TimeoutError:
+                        yield None
+                        continue
+                else:
+                    item = await q.get()
                 yield item
         finally:
             self._subscribers.discard(q)
@@ -701,28 +783,137 @@ class ColabServiceController:
         self._save_config()
         return self.config
 
-    async def _run_streaming(self, cmd: list[str], *, capture_summary: bool = False) -> tuple[int, dict[str, Any]]:
+    def _colab_log_path(self) -> Path:
+        return Path.home() / ".config" / "colab-cli" / "colab.log"
+
+    async def _tail_colab_log(
+        self,
+        log_path: Path,
+        start_offset: int,
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Tail colab-cli's internal file log so retries, 503s, and timeouts appear live in the UI."""
+        offset = start_offset
+        partial = ""
+
+        def _drain_once() -> None:
+            nonlocal offset, partial
+            if not log_path.exists():
+                return
+            try:
+                size = log_path.stat().st_size
+                if size < offset:
+                    offset = 0
+                    partial = ""
+                if size <= offset:
+                    return
+                with log_path.open("rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read(size - offset)
+                offset += len(chunk)
+            except OSError:
+                return
+
+            text = partial + chunk.decode("utf-8", errors="replace")
+            lines = text.splitlines(keepends=True)
+            partial = ""
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                partial = lines.pop()
+
+            for raw in lines:
+                parsed = _parse_colab_log_line(raw)
+                if parsed is not None:
+                    level, msg = parsed
+                    self.emit_log(msg, level=level)
+
+        while not stop_event.is_set():
+            _drain_once()
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+        _drain_once()
+        if partial:
+            parsed = _parse_colab_log_line(partial)
+            if parsed is not None:
+                level, msg = parsed
+                self.emit_log(msg, level=level)
+
+    async def _run_streaming(
+        self,
+        cmd: list[str],
+        *,
+        capture_summary: bool = False,
+        tail_colab_log: bool | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         self.emit_log("$ " + " ".join(cmd))
+        if tail_colab_log is None:
+            tail_colab_log = bool(cmd) and Path(cmd[0]).name == "colab"
+
+        stop_tail = asyncio.Event()
+        tail_task: asyncio.Task[None] | None = None
+        if tail_colab_log:
+            log_path = self._colab_log_path()
+            try:
+                start_offset = log_path.stat().st_size if log_path.exists() else 0
+            except OSError:
+                start_offset = 0
+            tail_task = asyncio.create_task(self._tail_colab_log(log_path, start_offset, stop_tail))
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=self._base_env(),
         )
+        self._active_proc = proc
         summary: dict[str, Any] = {}
-        assert proc.stdout is not None
-        async for raw_line in proc.stdout:
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if not line:
-                continue
-            self.emit_log(line)
-            if capture_summary and "DEPLOY_SUMMARY=" in line:
+        try:
+            assert proc.stdout is not None
+            async for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                self.emit_log(line, level=_classify_stream_level(line))
+                if capture_summary and "DEPLOY_SUMMARY=" in line:
+                    try:
+                        summary = json.loads(line.split("DEPLOY_SUMMARY=", 1)[1].strip())
+                    except Exception:
+                        pass
+            rc = await proc.wait()
+            return rc, summary
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.terminate()
                 try:
-                    summary = json.loads(line.split("DEPLOY_SUMMARY=", 1)[1].strip())
-                except Exception:
-                    pass
-        rc = await proc.wait()
-        return rc, summary
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            raise
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+            if tail_task is not None:
+                stop_tail.set()
+                try:
+                    await asyncio.wait_for(tail_task, timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    tail_task.cancel()
+
+    async def _cancel_active_deploy(self) -> None:
+        """Interrupt an in-progress deploy/start (e.g., stuck GPU allocation retries) before stopping."""
+        proc = self._active_proc
+        if proc and proc.returncode is None:
+            proc.terminate()
+        task = self._deploy_task
+        if task and not task.done():
+            self.emit_log("Cancelling in-progress deployment task...", level="warn")
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
 
     def _remote_env_args(self, action: str) -> list[str]:
         cfg = self.config
@@ -819,6 +1010,10 @@ class ColabServiceController:
                 self.state.last_api_activity_ts = time.time()
                 self.emit_log("Model deployment & OpenAI API Gateway are LIVE!")
                 await self.refresh_status()
+            except asyncio.CancelledError:
+                self.state.phase = "stopped"
+                self.emit_log("Deployment/start task cancelled.", level="warn")
+                raise
             except Exception as exc:
                 self.state.phase = "error"
                 self.state.last_error = str(exc)
@@ -845,6 +1040,7 @@ class ColabServiceController:
             return self.snapshot()
 
     async def stop_service(self) -> dict[str, Any]:
+        await self._cancel_active_deploy()
         async with self._op_lock:
             self.state.phase = "stopping"
             self.state.service_accepting_traffic = False
@@ -869,6 +1065,7 @@ class ColabServiceController:
 
     async def stop_all_sessions(self) -> dict[str, Any]:
         """Emergency kill-switch: stop ALL active Colab assignments (`colab stop --all`)."""
+        await self._cancel_active_deploy()
         async with self._op_lock:
             self.state.phase = "stopping"
             self.state.service_accepting_traffic = False
