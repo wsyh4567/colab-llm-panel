@@ -1685,9 +1685,7 @@ class ColabServiceController:
                         instance_id=inst.id,
                     )
 
-                if action == "start":
-                    await self._ensure_tunnel_running(inst)
-                    await asyncio.sleep(2.0)
+                if action == "start" and inst.runtime.tunnel_connected:
                     if await self._probe_tunnel_health(inst):
                         inst.runtime.service_accepting_traffic = True
                         inst.runtime.remote_healthy = True
@@ -1701,6 +1699,9 @@ class ColabServiceController:
                         )
                         await self.refresh_status()
                         return
+
+                # Never run `colab ssh --force` concurrently with `colab exec` on the same Jupyter kernel
+                await self._stop_tunnel(inst)
 
                 if action == "deploy":
                     await self._maybe_upload_cached_llama(inst)
