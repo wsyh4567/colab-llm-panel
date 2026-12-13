@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useDialog, useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
+import { NButton, useDialog, useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
 import {
   AddOutline,
   RefreshOutline,
@@ -205,10 +205,32 @@ const thinkingOptions = computed(() =>
       ]
 )
 
-const inspectColumns: DataTableColumns<{ path: string; size_gb: number }> = [
+const inspectColumns = computed<DataTableColumns<{ path: string; size_gb: number }>>(() => [
   { title: 'GGUF Path', key: 'path', ellipsis: { tooltip: true } },
   { title: 'Size (GB)', key: 'size_gb', width: 110, sorter: (a, b) => a.size_gb - b.size_gb },
-]
+  {
+    title: locale.value === 'zh' ? '选用' : 'Use',
+    key: 'pick',
+    width: 90,
+    render: (row) =>
+      h(
+        NButton,
+        {
+          size: 'tiny',
+          type: 'primary',
+          secondary: true,
+          onClick: () => {
+            editCfg.quant = row.path
+            inspectModalOpen.value = false
+            message.success(
+              locale.value === 'zh' ? `已选用文件：${row.path}` : `Selected file: ${row.path}`
+            )
+          },
+        },
+        { default: () => (locale.value === 'zh' ? '选用' : 'Select') }
+      ),
+  },
+])
 
 async function handleCheckGpus() {
   checkingGpus.value = true
@@ -501,7 +523,13 @@ function confirmDeleteInstance() {
           </n-form-item-gi>
 
           <n-form-item-gi :label="t('deploy.quant')">
-            <n-select v-model:value="editCfg.quant" :options="quantSelectOptions" />
+            <n-select
+              v-model:value="editCfg.quant"
+              :options="quantSelectOptions"
+              filterable
+              tag
+              :placeholder="locale === 'zh' ? '选预设，或直接输入任意量化名/具体 .gguf 文件名' : 'Select preset or type any quant / exact .gguf filename'"
+            />
           </n-form-item-gi>
 
           <n-form-item-gi :label="t('deploy.ctxSize')">

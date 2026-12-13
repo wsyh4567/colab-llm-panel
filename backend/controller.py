@@ -1295,13 +1295,16 @@ class ColabServiceController:
             balance = float(raw.get("currentBalance", self.state.cu_balance or 0.0))
             if isinstance(eligible_raw, list):
                 eligible_set = {str(g).upper() for g in eligible_raw}
-                for gpu_key in GPU_PRESETS:
+                all_gpu_keys = list(GPU_PRESETS.keys()) + [
+                    g for g in sorted(eligible_set) if g not in {k.upper() for k in GPU_PRESETS}
+                ]
+                for gpu_key in all_gpu_keys:
                     if gpu_key.upper() not in eligible_set:
                         availability[gpu_key] = {
                             "available": False,
                             "reason": "当前 Colab 订阅/账号不可用",
                         }
-                    elif balance <= 0.01 and gpu_key.upper() in ("G4", "A100", "H100"):
+                    elif balance <= 0.01 and gpu_key.upper() not in ("T4",):
                         availability[gpu_key] = {
                             "available": False,
                             "reason": "Compute Units 余额不足",
@@ -1591,10 +1594,11 @@ class ColabServiceController:
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
 
-    def _remote_env_args(self, cfg: DeployConfig, action: str) -> list[str]:
+    def _remote_env_args(self, cfg: DeployConfig, action: str, model_alias: str = "") -> list[str]:
         args = [
             "--env", f"ACTION={action}",
             "--env", f"HF_REPO={cfg.hf_repo}",
+            "--env", f"MODEL_ALIAS={model_alias}",
             "--env", f"QUANT={cfg.quant}",
             "--env", f"CTX_SIZE={cfg.ctx_size}",
             "--env", f"N_CPU_MOE={cfg.n_cpu_moe}",
@@ -1696,7 +1700,7 @@ class ColabServiceController:
 
                 cmd = [
                     colab, "exec", "-s", cfg.session, "--timeout", "0",
-                    *self._remote_env_args(cfg, action),
+                    *self._remote_env_args(cfg, action, model_alias=inst.model_alias),
                     "-f", str(REMOTE_SCRIPT),
                 ]
                 rc, summary = await self._run_streaming(
@@ -2132,6 +2136,19 @@ class ColabServiceController:
     def snapshot(self) -> dict[str, Any]:
         self._sync_aggregate_state()
         primary = self._primary_instance()
+        dynamic_gpus: dict[str, dict[str, Any]] = dict(GPU_PRESETS)
+        for gpu_key in self.state.gpu_availability:
+            if gpu_key not in dynamic_gpus:
+                dynamic_gpus[gpu_key] = {
+                    "label": f"Colab {gpu_key}",
+                    "vram_gb": 0,
+                    "est_cu_hr": 0.0,
+                    "recommended_quant": "auto",
+                    "recommended_ctx": 32768,
+                    "recommended_ncmoe": 0,
+                    "recommended_ngram_gpu": False,
+                    "note": "Colab 账号动态检测解锁的新显卡规格",
+                }
         return {
             "state": asdict(self.state),
             "config": asdict(primary.config) if primary else asdict(DeployConfig()),
@@ -2141,7 +2158,7 @@ class ColabServiceController:
             "api_keys": [asdict(k) for k in self.api_keys],
             "idle_remaining_seconds": primary.idle_remaining_seconds() if primary else None,
             "presets": {
-                "gpus": GPU_PRESETS,
+                "gpus": dynamic_gpus,
                 "quants": QUANT_OPTIONS,
                 "models": MODEL_PRESETS,
                 "ctx_sizes": CTX_PRESETS,

@@ -35,44 +35,12 @@ ENABLE_VISION = os.environ.get("ENABLE_VISION", "0").strip() in ("1", "true", "y
 ENABLE_MTP = os.environ.get("ENABLE_MTP", "1").strip() in ("1", "true", "yes")
 PORT = int(os.environ.get("PORT", "18080"))
 API_KEY = os.environ.get("API_KEY", "").strip()
+MODEL_ALIAS = os.environ.get("MODEL_ALIAS", "").strip()
 MODEL_DIR = Path(os.environ.get("MODEL_DIR", "/content/models/gguf"))
 LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", "/content/llama.cpp"))
 LOG_FILE = Path("/content/llama-server.log")
 PID_FILE = Path("/content/llama-server.pid")
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip() or None
-
-# Known 2-shard mapping for OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF
-OS_SOFTWARE_QUANTS = {
-    "GSQ-RCO-IQ2_S": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00002-of-00002.gguf",
-    ),
-    "UD-Q2_K_XL": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q2_K_XL-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q2_K_XL-00002-of-00002.gguf",
-    ),
-    "UD-Q3_K_XL": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q3_K_XL-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q3_K_XL-00002-of-00002.gguf",
-    ),
-    "UD-IQ4_XS": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00002-of-00002.gguf",
-    ),
-    "UD-Q4_K_XL": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q4_K_XL-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q4_K_XL-00002-of-00002.gguf",
-    ),
-    "UD-Q5_K_XL": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q5_K_XL-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q5_K_XL-00002-of-00002.gguf",
-    ),
-    "UD-Q8_K_XL": (
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q8_K_XL-00001-of-00002.gguf",
-        "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-Q8_K_XL-00002-of-00002.gguf",
-    ),
-}
-OS_SOFTWARE_MMPROJ = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 
 
 def log(msg: str) -> None:
@@ -360,20 +328,43 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
     }
     search_tiers = fallback_map.get(quant, [quant, "UD-Q4_K_XL", "Q4_K_M", "UD-IQ4_XS", "IQ4_XS"])
     matched: list[str] = []
-    for tier in search_tiers:
-        hits = sorted(f for f in model_files if tier.lower() in f.lower())
-        if hits:
-            first = hits[0]
-            if "-00001-of-" in first:
-                prefix = first.split("-00001-of-")[0]
-                matched = sorted(f for f in hits if f.startswith(prefix))
-            else:
-                matched = [first]
-            log(f"Matched quant tier '{tier}' in {HF_REPO}: {matched}")
-            break
+    # 1. Exact path or filename match (when user selected a specific .gguf file from Inspector)
+    exact_hits = [f for f in model_files if f.lower() == quant.lower() or f.split("/")[-1].lower() == quant.lower()]
+    if exact_hits:
+        first = exact_hits[0]
+        if "-00001-of-" in first:
+            prefix = first.split("-00001-of-")[0]
+            matched = sorted(f for f in model_files if f.startswith(prefix))
+        else:
+            matched = [first]
+        log(f"Matched exact GGUF file in {HF_REPO}: {matched}")
+
+    # 2. Tier & smart fallback search
+    if not matched:
+        for tier in search_tiers:
+            hits = sorted(f for f in model_files if tier.lower() in f.lower())
+            if hits:
+                first = hits[0]
+                if "-00001-of-" in first:
+                    prefix = first.split("-00001-of-")[0]
+                    matched = sorted(f for f in hits if f.startswith(prefix))
+                else:
+                    matched = [first]
+                log(f"Matched quant tier '{tier}' in {HF_REPO}: {matched}")
+                break
+
+    # 3. Last-resort dynamic fallback: pick the first available GGUF (or its shard group) in the repo
+    if not matched and model_files:
+        first = sorted(model_files)[0]
+        if "-00001-of-" in first:
+            prefix = first.split("-00001-of-")[0]
+            matched = sorted(f for f in model_files if f.startswith(prefix))
+        else:
+            matched = [first]
+        log(f"Quant '{quant}' not found explicitly; dynamically using available GGUF in {HF_REPO}: {matched}")
 
     if not matched:
-        raise ValueError(f"No GGUF files matching '{quant}' (or fallbacks) in {HF_REPO}")
+        raise ValueError(f"No GGUF files found in {HF_REPO}")
     for fname in matched:
         log(f"Downloading {HF_REPO}/{fname} -> {MODEL_DIR}")
         hf_hub_download(repo_id=HF_REPO, filename=fname, local_dir=str(MODEL_DIR), token=HF_TOKEN)
@@ -413,6 +404,7 @@ def start_server(bin_path: Path, model_path: Path, mmproj_path: Path | None, pro
 
     is_qwen4 = "qwen4" in HF_REPO.lower() or "qwen4" in model_path.name.lower()
     repo_slug = HF_REPO.split("/")[-1].lower().replace("-gguf", "")
+    effective_alias = MODEL_ALIAS or f"{repo_slug}-{profile['quant']}"
 
     cmd = [
         str(bin_path),
@@ -430,7 +422,7 @@ def start_server(bin_path: Path, model_path: Path, mmproj_path: Path | None, pro
         "--port",
         str(PORT),
         "--alias",
-        f"{repo_slug}-{profile['quant']}",
+        effective_alias,
     ]
 
     if is_qwen4 and "--lazy-mode" in help_text:
@@ -512,10 +504,10 @@ def wait_for_health(proc: subprocess.Popen, timeout_sec: int = 300) -> None:
     raise TimeoutError(f"Timed out waiting for llama-server health.\n--- LOG TAIL ---\n{tail}")
 
 
-def smoke_test() -> None:
+def smoke_test(model_alias: str = "") -> None:
     url = f"http://127.0.0.1:{PORT}/v1/chat/completions"
     payload = {
-        "model": "local-model",
+        "model": model_alias or MODEL_ALIAS or "local-model",
         "messages": [{"role": "user", "content": "Reply in one short sentence confirming the inference server is ready."}],
         "max_tokens": 96,
     }
