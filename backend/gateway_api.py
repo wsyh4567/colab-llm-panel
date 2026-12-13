@@ -141,12 +141,15 @@ async def proxy_openai_v1(path: str, request: Request):
         return JSONResponse(status_code=200, content=_build_models_payload(key_record))
 
     body = await request.body()
+    parsed_body: dict[str, Any] | None = None
     requested_model: str | None = None
     if body:
         try:
             parsed = json.loads(body)
-            if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
-                requested_model = parsed["model"]
+            if isinstance(parsed, dict):
+                parsed_body = parsed
+                if isinstance(parsed.get("model"), str):
+                    requested_model = parsed["model"]
         except Exception:
             pass
 
@@ -191,6 +194,22 @@ async def proxy_openai_v1(path: str, request: Request):
                 }
             },
         )
+
+    # Prevent Qwen4 / Jinja template 500 error when client (e.g. Codex /v1/responses) sends
+    # reasoning.effort=high|medium|low while the deployed llama-server runs with thinking=off.
+    effective_thinking = str(
+        target_inst.runtime.deploy_summary.get("thinking", target_inst.config.thinking)
+    ).lower()
+    if parsed_body is not None and effective_thinking == "off":
+        changed = False
+        if "reasoning" in parsed_body:
+            parsed_body.pop("reasoning", None)
+            changed = True
+        if "reasoning_effort" in parsed_body:
+            parsed_body.pop("reasoning_effort", None)
+            changed = True
+        if changed:
+            body = json.dumps(parsed_body, ensure_ascii=False).encode("utf-8")
 
     controller.mark_api_activity(target_inst.id)
     controller.record_api_key_usage(key_record)
