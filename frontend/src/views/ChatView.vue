@@ -517,17 +517,15 @@ onBeforeUnmount(() => {
       <!-- Messages Stream -->
       <div ref="messagesBoxRef" class="chat-messages">
         <div v-if="!activeSession.messages.length" class="chat-empty">
-          <n-empty :description="t('chat.emptyDesc')">
-            <template #extra>
-              <n-text depth="3" style="font-size: 12.5px">
-                <template v-if="activeChatInstance">
-                  {{ activeChatInstance.name }} ({{ activeChatInstance.model_alias }}) ·
-                  {{ activeChatInstance.runtime.active_gpu || activeChatInstance.config.gpu }}
-                </template>
-                <template v-else>{{ t('chat.noRunningModel') }}</template>
-              </n-text>
+          <div class="chat-empty-title">{{ t('chat.title') }}</div>
+          <div class="chat-empty-desc">{{ t('chat.emptyDesc') }}</div>
+          <div class="chat-empty-model mono">
+            <template v-if="activeChatInstance">
+              <span class="status-dot" :class="activeChatInstance.runtime.service_accepting_traffic ? 'online' : 'idle'" />
+              <span>{{ activeChatInstance.name }} ({{ activeChatInstance.model_alias }}) · {{ activeChatInstance.runtime.active_gpu || activeChatInstance.config.gpu }}</span>
             </template>
-          </n-empty>
+            <template v-else>{{ t('chat.noRunningModel') }}</template>
+          </div>
         </div>
 
         <div
@@ -553,7 +551,7 @@ onBeforeUnmount(() => {
               />
 
               <div class="msg-footer">
-                <span class="msg-meta">{{ msg.meta || '' }}</span>
+                <span class="msg-meta mono">{{ msg.meta || '' }}</span>
                 <n-space :size="4">
                   <n-button size="tiny" quaternary @click="copyMessage(msg.content)">
                     <template #icon><n-icon><CopyOutline /></n-icon></template>
@@ -576,28 +574,30 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Composer -->
+      <!-- Floating Capsule Composer -->
       <footer class="chat-composer">
-        <div class="composer-inner">
+        <div class="composer-capsule">
           <n-input
             v-model:value="inputText"
             type="textarea"
+            :bordered="false"
             :autosize="{ minRows: 2, maxRows: 6 }"
             :placeholder="t('chat.inputPh')"
             :disabled="streaming"
             @keydown="handleKeydown"
           />
           <div class="composer-actions">
-            <n-text depth="3" style="font-size: 12px">
+            <span class="composer-meta mono">
               {{ activeChatInstance ? activeChatInstance.model_alias : t('chat.noRunningModel') }} ·
               max_tokens {{ params.maxTokens }} · T={{ params.temperature }}
-            </n-text>
-            <n-button v-if="streaming" type="error" @click="stopGenerating">
+            </span>
+            <n-button v-if="streaming" size="small" type="error" @click="stopGenerating">
               <template #icon><n-icon><StopCircleOutline /></n-icon></template>
               {{ t('chat.stop') }}
             </n-button>
             <n-button
               v-else
+              size="small"
               type="primary"
               :disabled="!inputText.trim() || !canSend"
               @click="sendPrompt()"
@@ -644,15 +644,17 @@ onBeforeUnmount(() => {
   height: 100%;
   width: 100%;
   overflow: hidden;
+  background: var(--bg-canvas);
 }
 
 .chat-sidebar {
-  width: 240px;
+  width: 236px;
   flex-shrink: 0;
-  border-right: 1px solid rgba(128, 128, 128, 0.2);
+  background: var(--bg-sider);
+  border-right: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
-  padding: 12px;
+  padding: 12px 10px;
   gap: 10px;
 }
 
@@ -667,27 +669,33 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .session-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: 8px;
+  border: 1px solid transparent;
   cursor: pointer;
-  font-size: 13px;
-  transition: background-color 0.15s ease;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
 .session-item:hover {
-  background: rgba(128, 128, 128, 0.1);
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .session-item.active {
-  background: rgba(37, 99, 235, 0.14);
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
   font-weight: 600;
+  box-shadow: var(--shadow-card);
 }
 
 .session-title {
@@ -698,7 +706,7 @@ onBeforeUnmount(() => {
 }
 
 .session-del {
-  opacity: 0.65;
+  opacity: 0.55;
 }
 
 .chat-main {
@@ -712,8 +720,9 @@ onBeforeUnmount(() => {
 .chat-header {
   min-height: 52px;
   flex-shrink: 0;
-  padding: 6px 18px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -724,21 +733,50 @@ onBeforeUnmount(() => {
 .chat-messages {
   flex: 1;
   overflow-y: auto;
-  padding: 20px 24px;
+  padding: 24px 24px 12px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 
 .chat-empty {
   margin: auto;
+  text-align: center;
   padding: 40px 16px;
+  max-width: 440px;
+}
+
+.chat-empty-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.chat-empty-desc {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  margin-top: 6px;
+  line-height: 1.6;
+}
+
+.chat-empty-model {
+  margin-top: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
 }
 
 .msg-row {
   display: flex;
   width: 100%;
-  max-width: 900px;
+  max-width: 800px;
   margin: 0 auto;
 }
 
@@ -753,27 +791,28 @@ onBeforeUnmount(() => {
 .msg-bubble {
   border-radius: 12px;
   padding: 12px 16px;
-  max-width: 88%;
+  max-width: 85%;
 }
 
 .msg-bubble.user {
-  background: #2563eb;
-  color: #ffffff;
-  font-size: 14.5px;
+  background: var(--accent-primary);
+  color: var(--accent-primary-text);
+  font-size: 14px;
   line-height: 1.6;
 }
 
 .msg-bubble.assistant {
   width: 100%;
   max-width: 100%;
-  background: rgba(128, 128, 128, 0.08);
-  border: 1px solid rgba(128, 128, 128, 0.18);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
 }
 
 .msg-footer {
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid rgba(128, 128, 128, 0.14);
+  border-top: 1px solid var(--border-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -781,22 +820,32 @@ onBeforeUnmount(() => {
 }
 
 .msg-meta {
-  font-size: 11.5px;
-  opacity: 0.65;
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .chat-composer {
   flex-shrink: 0;
-  border-top: 1px solid rgba(128, 128, 128, 0.2);
-  padding: 12px 24px 16px;
+  padding: 10px 24px 18px;
+  background: var(--bg-canvas);
 }
 
-.composer-inner {
-  max-width: 900px;
+.composer-capsule {
+  max-width: 800px;
   margin: 0 auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 8px 12px 10px;
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.composer-capsule:focus-within {
+  border-color: var(--accent-primary);
 }
 
 .composer-actions {
@@ -804,5 +853,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.composer-meta {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 </style>

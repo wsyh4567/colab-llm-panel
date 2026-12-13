@@ -327,102 +327,126 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
 </script>
 
 <template>
-  <n-space vertical :size="16">
-    <!-- Auth Switch & KPIs -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="16" :y-gap="16">
-      <n-grid-item :span="2">
-        <div class="dash-kpi">
-          <n-space align="center" justify="space-between" style="height: 100%">
-            <div>
-              <div style="font-weight: 700; font-size: 14.5px; margin-bottom: 6px">{{ t('keys.authSwitch') }}</div>
-              <n-text depth="3" style="font-size: 12.5px">
-                {{ requireApiKey ? t('keys.authOnDesc') : t('keys.authOffDesc') }}
-              </n-text>
+  <div class="keys-stack">
+    <!-- Auth Switch & Gateway Summary -->
+    <div class="keys-kpi-grid">
+      <div class="v-kpi span-2">
+        <div class="auth-card-inner">
+          <div>
+            <div class="auth-title">{{ t('keys.authSwitch') }}</div>
+            <div class="auth-desc">
+              {{ requireApiKey ? t('keys.authOnDesc') : t('keys.authOffDesc') }}
             </div>
-            <n-switch :value="requireApiKey" :loading="saving" @update:value="handleToggleAuth" />
-          </n-space>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('keys.activeKeys') }}</span>
-            <div class="dash-kpi-icon blue">
-              <n-icon :size="18"><KeyOutline /></n-icon>
+            <div class="endpoint-strip mono">
+              <span>Base URL: {{ apiBaseUrl }}</span>
+              <n-button size="tiny" quaternary @click="copyText(apiBaseUrl, 'Base URL')">
+                <template #icon><n-icon><CopyOutline /></n-icon></template>
+                {{ t('common.copy') }}
+              </n-button>
             </div>
           </div>
-          <div class="dash-kpi-value">{{ enabledKeys.length }} / {{ apiKeys.length }}</div>
-          <div class="dash-kpi-sub">{{ t('keys.totalKeys') }}：{{ apiKeys.length }}</div>
+          <n-switch :value="requireApiKey" :loading="saving" @update:value="handleToggleAuth" />
         </div>
-      </n-grid-item>
+      </div>
 
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('keys.totalCalls') }}</span>
-            <div class="dash-kpi-icon violet">
-              <n-icon :size="18"><PulseOutline /></n-icon>
-            </div>
-          </div>
-          <div class="dash-kpi-value">
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('keys.activeKeys') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><KeyOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ enabledKeys.length }} / {{ apiKeys.length }}</div>
+          <span class="v-kpi-badge" :class="requireApiKey ? 'ok' : 'neutral'">
+            {{ requireApiKey ? (locale === 'zh' ? '鉴权开启' : 'Auth ON') : (locale === 'zh' ? '开放访问' : 'Open') }}
+          </span>
+        </div>
+        <div class="v-kpi-foot">{{ t('keys.totalKeys') }}：{{ apiKeys.length }}</div>
+      </div>
+
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('keys.totalCalls') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><PulseOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">
             <span>{{ totalKeyCalls }}</span>
-            <span class="dash-kpi-unit">{{ locale === 'zh' ? '次' : 'calls' }}</span>
+            <span class="v-kpi-unit">{{ locale === 'zh' ? '次' : 'calls' }}</span>
           </div>
-          <div class="dash-kpi-sub">{{ requireApiKey ? t('common.enabled') : t('common.disabled') }}</div>
         </div>
-      </n-grid-item>
-    </n-grid>
+        <div class="v-kpi-foot">{{ requireApiKey ? t('common.enabled') : t('common.disabled') }}</div>
+      </div>
+    </div>
 
-    <!-- Keys Table -->
-    <n-card :title="t('keys.title')" size="medium">
-      <template #header-extra>
+    <!-- Keys Table Surface -->
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div>
+          <div class="v-surface-title">{{ t('keys.title') }}</div>
+          <div class="v-surface-sub">
+            {{ locale === 'zh' ? '支持按密钥限定允许调用的模型列表与实时用量统计' : 'Manage per-key model scopes, rotation & call counts' }}
+          </div>
+        </div>
         <n-button type="primary" size="small" @click="openCreateModal">
           <template #icon><n-icon><AddOutline /></n-icon></template>
           {{ t('keys.createBtn') }}
         </n-button>
-      </template>
+      </div>
 
-      <n-data-table
-        v-if="apiKeys.length"
-        :columns="columns"
-        :data="apiKeys"
-        :row-key="(r: ApiKeyRecord) => r.id"
-        size="small"
-        :bordered="false"
-        :scroll-x="880"
-      />
-      <n-empty v-else :description="t('keys.empty')" style="padding: 32px 0" />
-    </n-card>
+      <div v-if="apiKeys.length" style="padding: 4px 10px 12px">
+        <n-data-table
+          :columns="columns"
+          :data="apiKeys"
+          :row-key="(r: ApiKeyRecord) => r.id"
+          size="small"
+          :bordered="false"
+          :scroll-x="880"
+        />
+      </div>
+      <div v-else class="keys-empty">
+        {{ t('keys.empty') }}
+      </div>
+    </div>
 
     <!-- Interactive Snippet Builder -->
-    <n-card :title="t('keys.snippetTitle')" size="medium">
-      <n-space vertical :size="12">
-        <n-grid cols="1 s:2" responsive="screen" :x-gap="12" :y-gap="8">
-          <n-grid-item>
-            <n-select v-model:value="snippetKeyVal" :options="keySelectOptions" size="small" clearable :placeholder="t('keys.selectKey')" />
-          </n-grid-item>
-          <n-grid-item>
-            <n-select v-model:value="snippetModelVal" :options="modelSelectOptions" size="small" clearable :placeholder="t('keys.selectModel')" />
-          </n-grid-item>
-        </n-grid>
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div>
+          <div class="v-surface-title">{{ t('keys.snippetTitle') }}</div>
+          <div class="v-surface-sub">
+            {{ locale === 'zh' ? '选择密钥与模型自动生成可直接运行的 OpenAI 兼容调用代码' : 'Generate ready-to-run OpenAI-compatible client snippets' }}
+          </div>
+        </div>
+      </div>
 
-        <n-tabs type="line" animated>
-          <n-tab-pane name="curl" tab="cURL">
-            <n-space vertical>
-              <pre class="snippet-pre mono">{{ curlCode }}</pre>
-              <n-button size="small" secondary @click="copyText(curlCode, 'cURL')">{{ t('common.copy') }} cURL</n-button>
-            </n-space>
-          </n-tab-pane>
-          <n-tab-pane name="python" tab="Python OpenAI SDK">
-            <n-space vertical>
-              <pre class="snippet-pre mono">{{ pythonCode }}</pre>
-              <n-button size="small" secondary @click="copyText(pythonCode, 'Python')">{{ t('common.copy') }} Python</n-button>
-            </n-space>
-          </n-tab-pane>
-        </n-tabs>
-      </n-space>
-    </n-card>
+      <div class="v-surface-body">
+        <n-space vertical :size="12">
+          <n-grid cols="1 s:2" responsive="screen" :x-gap="12" :y-gap="8">
+            <n-grid-item>
+              <n-select v-model:value="snippetKeyVal" :options="keySelectOptions" size="small" clearable :placeholder="t('keys.selectKey')" />
+            </n-grid-item>
+            <n-grid-item>
+              <n-select v-model:value="snippetModelVal" :options="modelSelectOptions" size="small" clearable :placeholder="t('keys.selectModel')" />
+            </n-grid-item>
+          </n-grid>
+
+          <n-tabs type="line" animated>
+            <n-tab-pane name="curl" tab="cURL">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ curlCode }}</pre>
+                <n-button size="small" secondary @click="copyText(curlCode, 'cURL')">{{ t('common.copy') }} cURL</n-button>
+              </n-space>
+            </n-tab-pane>
+            <n-tab-pane name="python" tab="Python OpenAI SDK">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ pythonCode }}</pre>
+                <n-button size="small" secondary @click="copyText(pythonCode, 'Python')">{{ t('common.copy') }} Python</n-button>
+              </n-space>
+            </n-tab-pane>
+          </n-tabs>
+        </n-space>
+      </div>
+    </div>
 
     <!-- Create / Edit Modal -->
     <n-modal
@@ -471,18 +495,79 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
         </n-space>
       </template>
     </n-modal>
-  </n-space>
+  </div>
 </template>
 
 <style scoped>
-.snippet-pre {
-  background: #0d1117;
-  color: #e6edf3;
-  padding: 12px 14px;
-  border-radius: 8px;
-  overflow-x: auto;
-  font-size: 12.5px;
+.keys-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.keys-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.span-2 {
+  grid-column: span 2;
+}
+
+@media (max-width: 1024px) {
+  .keys-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .keys-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+  .span-2 {
+    grid-column: span 1;
+  }
+}
+
+.auth-card-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 100%;
+}
+
+.auth-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.auth-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
   line-height: 1.5;
-  margin: 0;
+}
+
+.endpoint-strip {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 9px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.keys-empty {
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
 }
 </style>

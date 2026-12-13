@@ -295,75 +295,81 @@ function effectiveOauthUrl(acc: ColabAccount): string {
 </script>
 
 <template>
-  <n-space vertical :size="16" v-if="state">
+  <div v-if="state" class="acc-stack">
     <!-- KPI Summary Across All Accounts -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="16" :y-gap="16">
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('accounts.kpiLoggedIn') }}</span>
-            <div class="dash-kpi-icon blue">
-              <n-icon :size="18"><PeopleOutline /></n-icon>
-            </div>
-          </div>
-          <div class="dash-kpi-value">{{ authenticatedAccounts.length }} / {{ accounts.length }}</div>
-          <div class="dash-kpi-sub">
-            {{ t('accounts.kpiLoggedInSub', { auth: authenticatedAccounts.length, total: accounts.length }) }}
-          </div>
+    <div class="acc-kpi-grid">
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('accounts.kpiLoggedIn') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><PeopleOutline /></n-icon></span>
         </div>
-      </n-grid-item>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ authenticatedAccounts.length }} / {{ accounts.length }}</div>
+          <span class="v-kpi-badge" :class="authenticatedAccounts.length > 0 ? 'ok' : 'warn'">
+            {{ authenticatedAccounts.length > 0 ? (locale === 'zh' ? '正常' : 'Active') : (locale === 'zh' ? '待登录' : 'Sign in') }}
+          </span>
+        </div>
+        <div class="v-kpi-foot">
+          {{ t('accounts.kpiLoggedInSub', { auth: authenticatedAccounts.length, total: accounts.length }) }}
+        </div>
+      </div>
 
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('accounts.kpiTotalBalance') }}</span>
-            <div class="dash-kpi-icon emerald">
-              <n-icon :size="18"><WalletOutline /></n-icon>
-            </div>
-          </div>
-          <div class="dash-kpi-value">
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('accounts.kpiTotalBalance') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><WalletOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">
             <span>{{ totalBalance !== null ? totalBalance.toFixed(2) : '--' }}</span>
-            <span v-if="totalBalance !== null" class="dash-kpi-unit">CU</span>
+            <span v-if="totalBalance !== null" class="v-kpi-unit">CU</span>
           </div>
-          <div class="dash-kpi-sub">{{ t('accounts.kpiTotalBalanceSub') }}</div>
+          <span class="v-kpi-badge neutral">
+            {{ locale === 'zh' ? `约 ${estDaysFor(totalBalance, totalRate)}` : estDaysFor(totalBalance, totalRate) }}
+          </span>
         </div>
-      </n-grid-item>
+        <div class="v-kpi-foot">{{ t('accounts.kpiTotalBalanceSub') }}</div>
+      </div>
 
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('accounts.kpiTotalRate') }}</span>
-            <div class="dash-kpi-icon amber">
-              <n-icon :size="18"><FlashOutline /></n-icon>
-            </div>
-          </div>
-          <div class="dash-kpi-value">
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('accounts.kpiTotalRate') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><FlashOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">
             <span>{{ totalRate.toFixed(2) }}</span>
-            <span class="dash-kpi-unit">{{ t('common.cuPerHr') }}</span>
-          </div>
-          <div class="dash-kpi-sub">
-            {{ locale === 'zh' ? `按每天 8h 预计可用 ${estDaysFor(totalBalance, totalRate)}` : `Est. at 8h/d: ${estDaysFor(totalBalance, totalRate)}` }}
+            <span class="v-kpi-unit">{{ t('common.cuPerHr') }}</span>
           </div>
         </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="dash-kpi">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">{{ t('accounts.kpiActiveVms') }}</span>
-            <div class="dash-kpi-icon violet">
-              <n-icon :size="18"><HardwareChipOutline /></n-icon>
-            </div>
-          </div>
-          <div class="dash-kpi-value">{{ totalActiveVms }}</div>
-          <div class="dash-kpi-sub">{{ t('accounts.kpiActiveVmsSub') }}</div>
+        <div class="v-kpi-foot">
+          {{ locale === 'zh' ? `按每天 8h 预计可用 ${estDaysFor(totalBalance, totalRate)}` : `Est. at 8h/d: ${estDaysFor(totalBalance, totalRate)}` }}
         </div>
-      </n-grid-item>
-    </n-grid>
+      </div>
 
-    <!-- Main Account Management Card -->
-    <n-card :title="t('accounts.title')" size="medium">
-      <template #header-extra>
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ t('accounts.kpiActiveVms') }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><HardwareChipOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ totalActiveVms }}</div>
+          <span class="v-kpi-badge" :class="totalActiveVms > 0 ? 'ok' : 'neutral'">
+            {{ totalActiveVms > 0 ? (locale === 'zh' ? '计费中' : 'Running') : (locale === 'zh' ? '0 计费' : 'Idle') }}
+          </span>
+        </div>
+        <div class="v-kpi-foot">{{ t('accounts.kpiActiveVmsSub') }}</div>
+      </div>
+    </div>
+
+    <!-- Main Account Pool Surface -->
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div>
+          <div class="v-surface-title">{{ t('accounts.title') }}</div>
+          <div class="v-surface-sub">{{ t('accounts.isolationTip') }}</div>
+        </div>
+
         <n-space :size="8" wrap>
           <n-button size="small" secondary :loading="refreshingAll" @click="handleRefreshAll">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
@@ -374,232 +380,217 @@ function effectiveOauthUrl(acc: ColabAccount): string {
             {{ t('accounts.addBtn') }}
           </n-button>
         </n-space>
-      </template>
+      </div>
 
-      <n-space vertical :size="14">
-        <n-alert type="info" :show-icon="false" style="font-size: 12.5px">
-          {{ t('accounts.isolationTip') }}
-        </n-alert>
-
-        <n-grid cols="1 m:2 xl:3" responsive="screen" :x-gap="14" :y-gap="14">
-          <n-grid-item v-for="acc in accounts" :key="acc.id">
-            <div class="acc-card" :class="{ authed: acc.runtime.authenticated }">
-              <div class="acc-head">
-                <div class="acc-title-wrap">
-                  <span class="acc-title">{{ acc.name }}</span>
-                  <n-tag v-if="acc.is_default" type="primary" size="tiny" round :bordered="false">
-                    {{ t('accounts.defaultBadge') }}
-                  </n-tag>
-                </div>
-                <n-tag :type="acc.runtime.authenticated ? 'success' : 'default'" size="small" round>
-                  {{ acc.runtime.authenticated ? t('accounts.authed') : t('accounts.unauthed') }}
-                </n-tag>
+      <div class="v-surface-body">
+        <div class="acc-grid">
+          <div v-for="acc in accounts" :key="acc.id" class="acc-card">
+            <div class="acc-head">
+              <div class="acc-title-wrap">
+                <span class="status-dot" :class="acc.runtime.authenticated ? 'online' : 'idle'" />
+                <span class="acc-title">{{ acc.name }}</span>
+                <span v-if="acc.is_default" class="acc-default-pill">{{ t('accounts.defaultBadge') }}</span>
               </div>
+              <span class="v-kpi-badge" :class="acc.runtime.authenticated ? 'ok' : 'neutral'">
+                {{ acc.runtime.authenticated ? t('accounts.authed') : t('accounts.unauthed') }}
+              </span>
+            </div>
 
-              <div class="acc-sub">
-                <span v-if="acc.email" class="mono">{{ acc.email }}</span>
-                <span v-else class="mono" style="opacity: 0.55">ID: {{ acc.id }}</span>
-                <span v-if="acc.note" style="opacity: 0.72"> · {{ acc.note }}</span>
-              </div>
+            <div class="acc-sub">
+              <span v-if="acc.email" class="mono">{{ acc.email }}</span>
+              <span v-else class="mono">ID: {{ acc.id }}</span>
+              <span v-if="acc.note"> · {{ acc.note }}</span>
+            </div>
 
-              <!-- Quota & Usage Strip -->
-              <div class="acc-metrics">
-                <div class="acc-metric">
-                  <div class="acc-metric-label">{{ t('accounts.balance') }}</div>
-                  <div class="acc-metric-val">
-                    {{ acc.runtime.cu_balance !== null && acc.runtime.cu_balance !== undefined ? `${acc.runtime.cu_balance.toFixed(2)} CU` : '--' }}
-                  </div>
-                </div>
-                <div class="acc-metric">
-                  <div class="acc-metric-label">{{ t('accounts.rate') }}</div>
-                  <div class="acc-metric-val tabular">
-                    {{
-                      acc.runtime.cu_rate !== null && acc.runtime.cu_rate !== undefined
-                        ? `${acc.runtime.cu_rate.toFixed(2)} ${t('common.cuPerHr')}`
-                        : '--'
-                    }}
-                  </div>
-                </div>
-                <div class="acc-metric">
-                  <div class="acc-metric-label">{{ t('accounts.activeVms') }}</div>
-                  <div class="acc-metric-val">{{ acc.runtime.active_assignments }}</div>
-                </div>
-                <div class="acc-metric">
-                  <div class="acc-metric-label">{{ t('accounts.boundModels') }}</div>
-                  <div class="acc-metric-val">{{ boundModelsFor(acc.id).length }}</div>
+            <!-- Quota & Usage Strip -->
+            <div class="acc-metrics">
+              <div class="acc-metric">
+                <div class="acc-metric-label">{{ t('accounts.balance') }}</div>
+                <div class="acc-metric-val tabular">
+                  {{ acc.runtime.cu_balance !== null && acc.runtime.cu_balance !== undefined ? `${acc.runtime.cu_balance.toFixed(1)} CU` : '--' }}
                 </div>
               </div>
-
-              <!-- Eligible GPUs -->
-              <div class="acc-section">
-                <div class="acc-section-label">
-                  {{ t('accounts.eligibleGpus') }}
-                  <span v-if="acc.runtime.cu_balance !== null" style="opacity: 0.65">
-                    · {{ locale === 'zh' ? `每天 8h 约可用 ${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)}` : `~${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)} at 8h/d` }}
-                  </span>
+              <div class="acc-metric">
+                <div class="acc-metric-label">{{ t('accounts.rate') }}</div>
+                <div class="acc-metric-val tabular">
+                  {{
+                    acc.runtime.cu_rate !== null && acc.runtime.cu_rate !== undefined
+                      ? `${acc.runtime.cu_rate.toFixed(2)}`
+                      : '--'
+                  }}
                 </div>
-                <n-space :size="6" wrap>
-                  <n-tag
-                    v-for="gk in gpuKeysFor(acc)"
-                    :key="gk"
-                    size="tiny"
-                    round
-                    :type="acc.runtime.gpu_availability?.[gk]?.available ? 'success' : 'default'"
-                    :bordered="false"
-                    :style="acc.runtime.gpu_availability?.[gk]?.available ? '' : 'opacity: 0.45'"
-                    :title="acc.runtime.gpu_availability?.[gk]?.reason || ''"
-                  >
-                    {{ gk }}
-                  </n-tag>
-                </n-space>
               </div>
-
-              <!-- Active Sessions on this Account -->
-              <div v-if="acc.runtime.sessions_detail?.length" class="acc-section">
-                <div class="acc-section-label">{{ t('accounts.activeSessions') }}</div>
-                <n-space :size="6" wrap>
-                  <n-tag
-                    v-for="s in acc.runtime.sessions_detail"
-                    :key="s.name"
-                    size="tiny"
-                    type="info"
-                  >
-                    {{ s.name }} ({{ s.hardware || '--' }})
-                  </n-tag>
-                </n-space>
+              <div class="acc-metric">
+                <div class="acc-metric-label">{{ t('accounts.activeVms') }}</div>
+                <div class="acc-metric-val tabular">{{ acc.runtime.active_assignments }}</div>
               </div>
-
-              <!-- Error banner -->
-              <n-alert
-                v-if="acc.runtime.last_error"
-                type="error"
-                :show-icon="false"
-                style="padding: 6px 10px; font-size: 12px"
-              >
-                {{ acc.runtime.last_error }}
-              </n-alert>
-
-              <!-- Inline OAuth2 Login Box -->
-              <n-alert v-if="effectiveOauthUrl(acc)" type="info" :title="t('overview.oauthTitle')" style="padding: 8px 10px">
-                <n-space vertical :size="8">
-                  <a
-                    :href="effectiveOauthUrl(acc)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    style="word-break: break-all; font-size: 12px"
-                  >
-                    {{ effectiveOauthUrl(acc) }}
-                  </a>
-                  <n-input-group>
-                    <n-input
-                      v-model:value="oauthCodes[acc.id]"
-                      size="small"
-                      :placeholder="t('overview.oauthPlaceholder')"
-                      @keyup.enter="handleOAuthSubmit(acc)"
-                    />
-                    <n-button
-                      size="small"
-                      type="primary"
-                      :loading="cardBusyId === acc.id"
-                      @click="handleOAuthSubmit(acc)"
-                    >
-                      {{ t('overview.oauthSubmit') }}
-                    </n-button>
-                  </n-input-group>
-                </n-space>
-              </n-alert>
-
-              <!-- Actions -->
-              <div class="acc-actions">
-                <n-button
-                  size="tiny"
-                  :type="acc.runtime.authenticated ? 'default' : 'primary'"
-                  :secondary="acc.runtime.authenticated"
-                  :loading="cardBusyId === acc.id"
-                  @click="handleOAuthStart(acc)"
-                >
-                  <template #icon><n-icon><LogInOutline /></n-icon></template>
-                  {{ acc.runtime.authenticated ? t('accounts.btnRelogin') : t('accounts.btnLogin') }}
-                </n-button>
-
-                <n-button
-                  size="tiny"
-                  secondary
-                  :loading="cardBusyId === acc.id"
-                  @click="handleRefreshOne(acc)"
-                >
-                  <template #icon><n-icon><RefreshOutline /></n-icon></template>
-                  {{ t('accounts.btnRefresh') }}
-                </n-button>
-
-                <n-button
-                  v-if="acc.runtime.authenticated"
-                  size="tiny"
-                  secondary
-                  :loading="cardBusyId === acc.id"
-                  @click="handleCheckGpus(acc)"
-                >
-                  <template #icon><n-icon><HardwareChipOutline /></n-icon></template>
-                  {{ t('accounts.btnCheckGpus') }}
-                </n-button>
-
-                <n-button
-                  v-if="!acc.is_default"
-                  size="tiny"
-                  secondary
-                  :loading="cardBusyId === acc.id"
-                  @click="handleSetDefault(acc)"
-                >
-                  <template #icon><n-icon><StarOutline /></n-icon></template>
-                  {{ t('accounts.setDefault') }}
-                </n-button>
-
-                <n-button size="tiny" secondary @click="openEditModal(acc)">
-                  <template #icon><n-icon><CreateOutline /></n-icon></template>
-                  {{ t('common.edit') }}
-                </n-button>
-
-                <n-button
-                  v-if="acc.runtime.authenticated && acc.runtime.active_assignments > 0"
-                  size="tiny"
-                  type="warning"
-                  secondary
-                  :loading="cardBusyId === acc.id"
-                  @click="confirmStopAccountSessions(acc)"
-                >
-                  <template #icon><n-icon><WarningOutline /></n-icon></template>
-                  {{ t('accounts.btnStopAll') }}
-                </n-button>
-
-                <n-button
-                  v-if="acc.runtime.authenticated"
-                  size="tiny"
-                  type="error"
-                  quaternary
-                  :loading="cardBusyId === acc.id"
-                  @click="confirmLogout(acc)"
-                >
-                  <template #icon><n-icon><LogOutOutline /></n-icon></template>
-                  {{ t('overview.logout') }}
-                </n-button>
-
-                <n-button
-                  v-if="accounts.length > 1"
-                  size="tiny"
-                  type="error"
-                  quaternary
-                  :loading="cardBusyId === acc.id"
-                  @click="confirmDelete(acc)"
-                >
-                  <template #icon><n-icon><TrashOutline /></n-icon></template>
-                  {{ t('common.delete') }}
-                </n-button>
+              <div class="acc-metric">
+                <div class="acc-metric-label">{{ t('accounts.boundModels') }}</div>
+                <div class="acc-metric-val tabular">{{ boundModelsFor(acc.id).length }}</div>
               </div>
             </div>
-          </n-grid-item>
-        </n-grid>
-      </n-space>
-    </n-card>
+
+            <!-- Eligible GPUs -->
+            <div class="acc-section">
+              <div class="acc-section-label">
+                {{ t('accounts.eligibleGpus') }}
+                <span v-if="acc.runtime.cu_balance !== null">
+                  · {{ locale === 'zh' ? `8h/天约 ${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)}` : `~${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)} @ 8h/d` }}
+                </span>
+              </div>
+              <div class="gpu-chip-row">
+                <span
+                  v-for="gk in gpuKeysFor(acc)"
+                  :key="gk"
+                  class="gpu-chip mono"
+                  :class="{ on: acc.runtime.gpu_availability?.[gk]?.available }"
+                  :title="acc.runtime.gpu_availability?.[gk]?.reason || ''"
+                >
+                  {{ gk }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Active Sessions on this Account -->
+            <div v-if="acc.runtime.sessions_detail?.length" class="acc-section">
+              <div class="acc-section-label">{{ t('accounts.activeSessions') }}</div>
+              <div class="gpu-chip-row">
+                <span v-for="s in acc.runtime.sessions_detail" :key="s.name" class="gpu-chip on mono">
+                  {{ s.name }} ({{ s.hardware || '--' }})
+                </span>
+              </div>
+            </div>
+
+            <!-- Error banner -->
+            <n-alert
+              v-if="acc.runtime.last_error"
+              type="error"
+              :show-icon="false"
+              style="padding: 6px 10px; font-size: 12px"
+            >
+              {{ acc.runtime.last_error }}
+            </n-alert>
+
+            <!-- Inline OAuth2 Login Box -->
+            <n-alert v-if="effectiveOauthUrl(acc)" type="info" :title="t('overview.oauthTitle')" style="padding: 8px 10px">
+              <n-space vertical :size="8">
+                <a
+                  :href="effectiveOauthUrl(acc)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style="word-break: break-all; font-size: 12px"
+                >
+                  {{ effectiveOauthUrl(acc) }}
+                </a>
+                <n-input-group>
+                  <n-input
+                    v-model:value="oauthCodes[acc.id]"
+                    size="small"
+                    :placeholder="t('overview.oauthPlaceholder')"
+                    @keyup.enter="handleOAuthSubmit(acc)"
+                  />
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :loading="cardBusyId === acc.id"
+                    @click="handleOAuthSubmit(acc)"
+                  >
+                    {{ t('overview.oauthSubmit') }}
+                  </n-button>
+                </n-input-group>
+              </n-space>
+            </n-alert>
+
+            <!-- Actions -->
+            <div class="acc-actions">
+              <n-button
+                size="tiny"
+                :type="acc.runtime.authenticated ? 'default' : 'primary'"
+                :secondary="acc.runtime.authenticated"
+                :loading="cardBusyId === acc.id"
+                @click="handleOAuthStart(acc)"
+              >
+                <template #icon><n-icon><LogInOutline /></n-icon></template>
+                {{ acc.runtime.authenticated ? t('accounts.btnRelogin') : t('accounts.btnLogin') }}
+              </n-button>
+
+              <n-button
+                size="tiny"
+                secondary
+                :loading="cardBusyId === acc.id"
+                @click="handleRefreshOne(acc)"
+              >
+                <template #icon><n-icon><RefreshOutline /></n-icon></template>
+                {{ t('accounts.btnRefresh') }}
+              </n-button>
+
+              <n-button
+                v-if="acc.runtime.authenticated"
+                size="tiny"
+                secondary
+                :loading="cardBusyId === acc.id"
+                @click="handleCheckGpus(acc)"
+              >
+                <template #icon><n-icon><HardwareChipOutline /></n-icon></template>
+                {{ t('accounts.btnCheckGpus') }}
+              </n-button>
+
+              <n-button
+                v-if="!acc.is_default"
+                size="tiny"
+                secondary
+                :loading="cardBusyId === acc.id"
+                @click="handleSetDefault(acc)"
+              >
+                <template #icon><n-icon><StarOutline /></n-icon></template>
+                {{ t('accounts.setDefault') }}
+              </n-button>
+
+              <n-button size="tiny" secondary @click="openEditModal(acc)">
+                <template #icon><n-icon><CreateOutline /></n-icon></template>
+                {{ t('common.edit') }}
+              </n-button>
+
+              <n-button
+                v-if="acc.runtime.authenticated && acc.runtime.active_assignments > 0"
+                size="tiny"
+                type="warning"
+                secondary
+                :loading="cardBusyId === acc.id"
+                @click="confirmStopAccountSessions(acc)"
+              >
+                <template #icon><n-icon><WarningOutline /></n-icon></template>
+                {{ t('accounts.btnStopAll') }}
+              </n-button>
+
+              <n-button
+                v-if="acc.runtime.authenticated"
+                size="tiny"
+                type="error"
+                quaternary
+                :loading="cardBusyId === acc.id"
+                @click="confirmLogout(acc)"
+              >
+                <template #icon><n-icon><LogOutOutline /></n-icon></template>
+                {{ t('overview.logout') }}
+              </n-button>
+
+              <n-button
+                v-if="accounts.length > 1"
+                size="tiny"
+                type="error"
+                quaternary
+                :loading="cardBusyId === acc.id"
+                @click="confirmDelete(acc)"
+              >
+                <template #icon><n-icon><TrashOutline /></n-icon></template>
+                {{ t('common.delete') }}
+              </n-button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- Create / Edit Account Modal -->
     <n-modal
@@ -628,23 +619,66 @@ function effectiveOauthUrl(acc: ColabAccount): string {
         </n-space>
       </template>
     </n-modal>
-  </n-space>
+  </div>
 </template>
 
 <style scoped>
-.acc-card {
-  border: 1px solid rgba(128, 128, 128, 0.24);
-  border-radius: 12px;
-  padding: 14px;
+.acc-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  height: 100%;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  gap: 16px;
 }
 
-.acc-card.authed {
-  border-color: rgba(24, 160, 88, 0.45);
+.acc-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1080px) {
+  .acc-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .acc-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.acc-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1200px) {
+  .acc-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .acc-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.acc-card {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: 11px;
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  transition: border-color 0.15s ease;
+}
+
+.acc-card:hover {
+  border-color: var(--border-strong);
 }
 
 .acc-head {
@@ -662,54 +696,92 @@ function effectiveOauthUrl(acc: ColabAccount): string {
 }
 
 .acc-title {
-  font-weight: 700;
-  font-size: 15px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.acc-default-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
 .acc-sub {
   font-size: 12px;
-  opacity: 0.78;
+  color: var(--text-muted);
   word-break: break-all;
+  margin-top: -4px;
 }
 
 .acc-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(128, 128, 128, 0.08);
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
 }
 
 .acc-metric-label {
   font-size: 11px;
-  opacity: 0.65;
+  color: var(--text-muted);
 }
 
 .acc-metric-val {
-  font-size: 13.5px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
   margin-top: 2px;
 }
 
 .acc-section {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .acc-section-label {
   font-size: 11.5px;
-  opacity: 0.7;
+  color: var(--text-muted);
+}
+
+.gpu-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.gpu-chip {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  opacity: 0.5;
+}
+
+.gpu-chip.on {
+  opacity: 1;
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .acc-actions {
   margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid rgba(128, 128, 128, 0.14);
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
   display: flex;
   flex-wrap: wrap;
   gap: 6px;

@@ -501,12 +501,22 @@ function confirmDeleteInstance() {
 </script>
 
 <template>
-  <n-space vertical :size="16" v-if="state">
+  <div v-if="state" class="deploy-stack">
     <!-- Multi-Instance Switcher Bar -->
-    <n-card size="small" :title="t('deploy.instancesBar')">
-      <template #header-extra>
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div>
+          <div class="v-surface-title">{{ t('deploy.instancesBar') }}</div>
+          <div class="v-surface-sub">
+            {{
+              locale === 'zh'
+                ? '点选模型实例进行参数配置、显卡切换、部署或释放'
+                : 'Select an instance to configure, switch GPU, deploy, or release'
+            }}
+          </div>
+        </div>
         <n-space :size="8">
-          <n-button size="small" type="primary" secondary @click="startNewInstanceDraft">
+          <n-button size="small" secondary @click="startNewInstanceDraft">
             <template #icon><n-icon><AddOutline /></n-icon></template>
             {{ t('deploy.addInstance') }}
           </n-button>
@@ -522,58 +532,69 @@ function confirmDeleteInstance() {
             {{ t('deploy.deleteInstance') }}
           </n-button>
         </n-space>
-      </template>
+      </div>
 
-      <div class="inst-bar">
-        <div
-          v-for="inst in instances"
-          :key="inst.id"
-          class="inst-pill"
-          :class="{ active: !isCreatingNew && selectedInstanceId === inst.id }"
-          @click="loadInstanceIntoEditor(inst)"
-        >
-          <span class="inst-pill-name">{{ inst.name }}</span>
-          <n-tag :type="phaseMetaFor(inst.runtime.phase).type" size="tiny" round>
-            {{ phaseMetaFor(inst.runtime.phase).label }}
-          </n-tag>
-          <n-tag size="tiny" :bordered="false">{{ inst.runtime.active_gpu || inst.config.gpu }}</n-tag>
-        </div>
+      <div class="v-surface-body">
+        <div class="inst-bar">
+          <div
+            v-for="inst in instances"
+            :key="inst.id"
+            class="inst-pill"
+            :class="{ active: !isCreatingNew && selectedInstanceId === inst.id }"
+            @click="loadInstanceIntoEditor(inst)"
+          >
+            <span
+              class="status-dot"
+              :class="
+                inst.runtime.phase === 'running'
+                  ? 'online'
+                  : inst.runtime.phase === 'deploying' || inst.runtime.phase === 'starting'
+                    ? 'busy'
+                    : inst.runtime.phase === 'error'
+                      ? 'error'
+                      : 'idle'
+              "
+            />
+            <span class="inst-pill-name">{{ inst.name }}</span>
+            <span class="inst-pill-gpu mono">{{ inst.runtime.active_gpu || inst.config.gpu }}</span>
+            <span class="inst-pill-phase">{{ phaseMetaFor(inst.runtime.phase).label }}</span>
+          </div>
 
-        <div v-if="isCreatingNew" class="inst-pill active draft">
-          <span class="inst-pill-name">+ {{ editMeta.name || t('deploy.addInstance') }}</span>
-          <n-tag type="info" size="tiny" round>{{ locale === 'zh' ? '新建草稿' : 'New Draft' }}</n-tag>
+          <div v-if="isCreatingNew" class="inst-pill active draft">
+            <span class="status-dot busy" />
+            <span class="inst-pill-name">+ {{ editMeta.name || t('deploy.addInstance') }}</span>
+            <span class="inst-pill-phase">{{ locale === 'zh' ? '新建草稿' : 'New Draft' }}</span>
+          </div>
         </div>
       </div>
-    </n-card>
+    </div>
 
     <n-alert v-if="gpuMismatch && currentInst" type="warning" :title="t('deploy.mismatchTitle')">
       {{ currentInst.name }}: {{ currentInst.runtime.active_gpu }} → {{ editCfg.gpu }}
     </n-alert>
 
     <!-- 1. GPU Matrix -->
-    <n-card size="medium">
-      <template #header>
-        <n-space align="center" :size="10" wrap>
-          <span>{{ t('deploy.gpuSection') }}</span>
-          <n-tag v-if="selectedAccount" size="small" :type="selectedAccountAuthed ? 'info' : 'warning'" :bordered="false" round>
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div class="section-head-left">
+          <span class="v-surface-title">{{ t('deploy.gpuSection') }}</span>
+          <span v-if="selectedAccount" class="meta-chip tabular">
             {{ selectedAccount.name }}
             <template v-if="selectedAccount.runtime.cu_balance !== null && selectedAccount.runtime.cu_balance !== undefined">
               · {{ selectedAccount.runtime.cu_balance.toFixed(1) }} CU
             </template>
-          </n-tag>
-          <n-tag size="small" :type="availableGpuCount.ok > 0 ? 'success' : 'default'" :bordered="false" round>
+          </span>
+          <span class="v-kpi-badge" :class="availableGpuCount.ok > 0 ? 'ok' : 'neutral'">
             {{ t('deploy.availableCount', availableGpuCount) }}
-          </n-tag>
-        </n-space>
-      </template>
+          </span>
+        </div>
 
-      <template #header-extra>
-        <n-space :size="8" wrap>
+        <n-space :size="7" wrap>
           <n-button size="small" secondary :loading="checkingGpus" @click="handleCheckGpus">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
             {{ t('deploy.checkGpus') }}
           </n-button>
-          <n-button size="small" :disabled="busy" @click="handleSave">
+          <n-button size="small" secondary :disabled="busy" @click="handleSave">
             <template #icon><n-icon><SaveOutline /></n-icon></template>
             {{ t('deploy.saveOnly') }}
           </n-button>
@@ -589,7 +610,6 @@ function confirmDeleteInstance() {
           <n-button
             v-if="!isCreatingNew && currentInst?.runtime.phase === 'running'"
             size="small"
-            type="success"
             secondary
             @click="router.push({ name: 'chat', query: { instance: currentInst.id } })"
           >
@@ -609,30 +629,33 @@ function confirmDeleteInstance() {
           <n-button
             v-if="!isCreatingNew"
             size="small"
-            type="error"
+            :type="gpuMismatch ? 'warning' : 'default'"
             secondary
-            :disabled="busy || !selectedAccountAuthed"
-            @click="confirmStopCurrent"
-          >
-            <template #icon><n-icon><PowerOutline /></n-icon></template>
-            {{ t('overview.btnStop') }}
-          </n-button>
-          <n-button
-            v-if="!isCreatingNew"
-            size="small"
-            :type="gpuMismatch ? 'warning' : 'info'"
             :disabled="busy || currentBusy || !selectedAccountAuthed || !isGpuAvailable(editCfg.gpu)"
             @click="handleDeploy(true)"
           >
             <template #icon><n-icon><SwapHorizontalOutline /></n-icon></template>
             {{ t('deploy.deployRecreate') }}
           </n-button>
+          <n-button
+            v-if="!isCreatingNew"
+            size="small"
+            type="error"
+            quaternary
+            :disabled="busy || !selectedAccountAuthed"
+            @click="confirmStopCurrent"
+          >
+            <template #icon><n-icon><PowerOutline /></n-icon></template>
+            {{ t('overview.btnStop') }}
+          </n-button>
         </n-space>
-      </template>
+      </div>
 
-      <n-grid cols="1 s:2 m:3 l:5" responsive="screen" :x-gap="12" :y-gap="12">
-        <n-grid-item v-for="(preset, key) in gpuPresets" :key="key">
+      <div class="v-surface-body">
+        <div class="gpu-grid">
           <div
+            v-for="(preset, key) in gpuPresets"
+            :key="key"
             class="gpu-tile"
             :class="{
               selected: editCfg.gpu === key && isGpuAvailable(String(key)),
@@ -642,211 +665,211 @@ function confirmDeleteInstance() {
             @click="selectGpu(String(key))"
           >
             <div class="gpu-tile-head">
-              <span class="gpu-tile-name">{{ key }} · {{ preset.vram_gb }}GB</span>
-              <n-tag
+              <span class="gpu-tile-name">{{ key }} <span class="gpu-vram mono">{{ preset.vram_gb }}GB</span></span>
+              <span
                 v-if="currentInst?.runtime.active_gpu && currentInst.runtime.active_gpu.toUpperCase() === String(key).toUpperCase()"
-                type="success"
-                size="tiny"
-                round
+                class="v-kpi-badge ok"
               >
                 {{ t('deploy.gpuRunning') }}
-              </n-tag>
-              <n-tag v-else-if="!isGpuAvailable(String(key))" type="default" size="tiny" round>
+              </span>
+              <span v-else-if="!isGpuAvailable(String(key))" class="v-kpi-badge neutral">
                 {{ t('deploy.gpuUnavailable') }}
-              </n-tag>
-              <n-tag v-else type="info" size="tiny" :bordered="false" round>
-                {{ t('deploy.gpuAvailable') }}
-              </n-tag>
+              </span>
+              <span v-else class="gpu-dot-ok" />
             </div>
             <div class="gpu-tile-sub tabular">
               ~{{ preset.est_cu_hr }} {{ t('common.cuPerHr') }} ·
-              {{ locale === 'zh' ? `8小时约 ${ (preset.est_cu_hr * 8).toFixed(0) } CU` : `8h ≈ ${ (preset.est_cu_hr * 8).toFixed(0) } CU` }}
+              {{ locale === 'zh' ? `8h ≈ ${(preset.est_cu_hr * 8).toFixed(0)} CU` : `8h ≈ ${(preset.est_cu_hr * 8).toFixed(0)} CU` }}
             </div>
-            <div class="gpu-tile-sub">{{ preset.recommended_quant }}</div>
+            <div class="gpu-tile-quant mono">{{ preset.recommended_quant }}</div>
             <div class="gpu-tile-note">{{ isGpuAvailable(String(key)) ? preset.note : gpuReason(String(key)) }}</div>
           </div>
-        </n-grid-item>
-      </n-grid>
-    </n-card>
+        </div>
+      </div>
+    </div>
 
     <!-- 2. Model & Runtime Parameters -->
-    <n-card :title="t('deploy.modelSection')" size="medium">
-      <n-form label-placement="top">
-        <n-grid cols="1 m:4" responsive="screen" :x-gap="16">
-          <n-form-item-gi :label="t('deploy.accountField')">
-            <n-input-group>
-              <n-select v-model:value="editCfg.account_id" :options="accountSelectOptions" />
-              <n-button secondary @click="router.push({ name: 'accounts' })" :title="t('nav.accounts')">
-                <template #icon><n-icon><PeopleOutline /></n-icon></template>
-              </n-button>
-            </n-input-group>
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.instanceName')">
-            <n-input v-model:value="editMeta.name" placeholder="Qwen4-35B-A3B" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.modelAlias')">
-            <n-input v-model:value="editMeta.model_alias" placeholder="qwen4-35b-a3b" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.sessionName')">
-            <n-input v-model:value="editCfg.session" placeholder="colab-llm-2" />
-          </n-form-item-gi>
-        </n-grid>
-
-        <n-grid cols="1 m:2" responsive="screen" :x-gap="16">
-          <n-form-item-gi :span="2" :label="t('deploy.hfRepo')">
-            <n-input-group>
-              <n-select
-                v-model:value="editCfg.hf_repo"
-                :options="modelSelectOptions"
-                filterable
-                tag
-                placeholder="owner/repo"
-              />
-              <n-button secondary :loading="inspectingRepo" @click="handleInspectRepo">
-                <template #icon><n-icon><SearchOutline /></n-icon></template>
-                {{ t('deploy.inspectRepo') }}
-              </n-button>
-            </n-input-group>
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.quant')">
-            <n-select
-              v-model:value="editCfg.quant"
-              :options="quantSelectOptions"
-              filterable
-              tag
-              :placeholder="locale === 'zh' ? '选预设，或直接输入任意量化名/具体 .gguf 文件名' : 'Select preset or type any quant / exact .gguf filename'"
-            />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.ctxSize')">
-            <n-select v-model:value="editCfg.ctx_size" :options="ctxSelectOptions" filterable tag />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.nCpuMoe')">
-            <n-input v-model:value="editCfg.n_cpu_moe" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.ngram')">
-            <n-select v-model:value="editCfg.ngram_on_gpu" :options="ngramOptions" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.thinking')">
-            <n-select v-model:value="editCfg.thinking" :options="thinkingOptions" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :label="t('deploy.idleStop')">
-            <n-input-number v-model:value="editCfg.idle_stop_minutes" :min="0" :step="10" style="width: 100%" />
-          </n-form-item-gi>
-
-          <n-form-item-gi :span="2" :label="t('deploy.hfToken')">
-            <n-input v-model:value="editCfg.hf_token" type="password" show-password-on="click" placeholder="hf_..." />
-          </n-form-item-gi>
-        </n-grid>
-
-        <n-space :size="24" style="margin-top: 6px" wrap>
-          <n-space align="center">
-            <n-switch v-model:value="editCfg.enable_mtp" />
-            <span>{{ t('deploy.enableMtp') }}</span>
-          </n-space>
-          <n-space align="center">
-            <n-switch v-model:value="editCfg.enable_vision" />
-            <span>{{ t('deploy.enableVision') }}</span>
-          </n-space>
-        </n-space>
-      </n-form>
-    </n-card>
-
-    <!-- 3. Scheduled Active Window (Daytime Run / Nighttime Auto-Release) -->
-    <n-card size="medium">
-      <template #header>
-        <n-space align="center" :size="10" wrap>
-          <n-icon :size="18"><TimeOutline /></n-icon>
-          <span>{{ t('deploy.scheduleSection') }}</span>
-          <n-tag
-            v-if="editCfg.schedule_enabled && currentInst?.schedule_status"
-            size="small"
-            round
-            :type="currentInst.schedule_status.in_window ? 'success' : 'default'"
-          >
-            {{ currentInst.schedule_status.in_window ? t('overview.scheduleInWindow') : t('overview.scheduleSleeping') }}
-            · {{ currentInst.schedule_status.local_time }}
-          </n-tag>
-        </n-space>
-      </template>
-
-      <template #header-extra>
-        <n-space align="center" :size="8">
-          <span style="font-size: 13px">{{ t('deploy.scheduleEnable') }}</span>
-          <n-switch v-model:value="editCfg.schedule_enabled" />
-        </n-space>
-      </template>
-
-      <n-space vertical :size="14">
-        <n-space :size="8" wrap>
-          <n-button size="tiny" secondary @click="applySchedulePreset('daytime')">
-            {{ t('deploy.presetDaytime') }}
-          </n-button>
-          <n-button size="tiny" secondary @click="applySchedulePreset('workday')">
-            {{ t('deploy.presetWorkday') }}
-          </n-button>
-          <n-button size="tiny" secondary @click="applySchedulePreset('night_stop')">
-            {{ t('deploy.presetNightStopOnly') }}
-          </n-button>
-        </n-space>
-
-        <n-form label-placement="top" :disabled="!editCfg.schedule_enabled">
-          <n-grid cols="1 m:3" responsive="screen" :x-gap="16">
-            <n-form-item-gi :label="t('deploy.scheduleStart')">
-              <n-time-picker
-                v-model:formatted-value="editCfg.schedule_start"
-                format="HH:mm"
-                value-format="HH:mm"
-                style="width: 100%"
-              />
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div class="v-surface-title">{{ t('deploy.modelSection') }}</div>
+      </div>
+      <div class="v-surface-body">
+        <n-form label-placement="top">
+          <n-grid cols="1 m:4" responsive="screen" :x-gap="16">
+            <n-form-item-gi :label="t('deploy.accountField')">
+              <n-input-group>
+                <n-select v-model:value="editCfg.account_id" :options="accountSelectOptions" />
+                <n-button secondary @click="router.push({ name: 'accounts' })" :title="t('nav.accounts')">
+                  <template #icon><n-icon><PeopleOutline /></n-icon></template>
+                </n-button>
+              </n-input-group>
             </n-form-item-gi>
 
-            <n-form-item-gi :label="t('deploy.scheduleEnd')">
-              <n-time-picker
-                v-model:formatted-value="editCfg.schedule_end"
-                format="HH:mm"
-                value-format="HH:mm"
-                style="width: 100%"
-              />
+            <n-form-item-gi :label="t('deploy.instanceName')">
+              <n-input v-model:value="editMeta.name" placeholder="Qwen4-35B-A3B" />
             </n-form-item-gi>
 
-            <n-form-item-gi :label="t('deploy.scheduleTimezone')">
-              <n-select
-                v-model:value="editCfg.schedule_timezone"
-                :options="timezoneOptions"
-                filterable
-                tag
-              />
+            <n-form-item-gi :label="t('deploy.modelAlias')">
+              <n-input v-model:value="editMeta.model_alias" placeholder="qwen4-35b-a3b" />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.sessionName')">
+              <n-input v-model:value="editCfg.session" placeholder="colab-llm-2" />
             </n-form-item-gi>
           </n-grid>
 
-          <n-form-item :label="t('deploy.scheduleDays')">
-            <n-checkbox-group v-model:value="editCfg.schedule_days">
-              <n-space :size="14" wrap>
-                <n-checkbox v-for="d in weekdayOptions" :key="d.value" :value="d.value" :label="d.label" />
-              </n-space>
-            </n-checkbox-group>
-          </n-form-item>
+          <n-grid cols="1 m:2" responsive="screen" :x-gap="16">
+            <n-form-item-gi :span="2" :label="t('deploy.hfRepo')">
+              <n-input-group>
+                <n-select
+                  v-model:value="editCfg.hf_repo"
+                  :options="modelSelectOptions"
+                  filterable
+                  tag
+                  placeholder="owner/repo"
+                />
+                <n-button secondary :loading="inspectingRepo" @click="handleInspectRepo">
+                  <template #icon><n-icon><SearchOutline /></n-icon></template>
+                  {{ t('deploy.inspectRepo') }}
+                </n-button>
+              </n-input-group>
+            </n-form-item-gi>
 
-          <n-space align="center" :size="10">
-            <n-switch v-model:value="editCfg.schedule_auto_start" :disabled="!editCfg.schedule_enabled" />
-            <span>{{ t('deploy.scheduleAutoStart') }}</span>
+            <n-form-item-gi :label="t('deploy.quant')">
+              <n-select
+                v-model:value="editCfg.quant"
+                :options="quantSelectOptions"
+                filterable
+                tag
+                :placeholder="locale === 'zh' ? '选预设，或直接输入任意量化名/具体 .gguf 文件名' : 'Select preset or type any quant / exact .gguf filename'"
+              />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.ctxSize')">
+              <n-select v-model:value="editCfg.ctx_size" :options="ctxSelectOptions" filterable tag />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.nCpuMoe')">
+              <n-input v-model:value="editCfg.n_cpu_moe" />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.ngram')">
+              <n-select v-model:value="editCfg.ngram_on_gpu" :options="ngramOptions" />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.thinking')">
+              <n-select v-model:value="editCfg.thinking" :options="thinkingOptions" />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.idleStop')">
+              <n-input-number v-model:value="editCfg.idle_stop_minutes" :min="0" :step="10" style="width: 100%" />
+            </n-form-item-gi>
+
+            <n-form-item-gi :span="2" :label="t('deploy.hfToken')">
+              <n-input v-model:value="editCfg.hf_token" type="password" show-password-on="click" placeholder="hf_..." />
+            </n-form-item-gi>
+          </n-grid>
+
+          <n-space :size="24" style="margin-top: 4px" wrap>
+            <n-space align="center">
+              <n-switch v-model:value="editCfg.enable_mtp" />
+              <span>{{ t('deploy.enableMtp') }}</span>
+            </n-space>
+            <n-space align="center">
+              <n-switch v-model:value="editCfg.enable_vision" />
+              <span>{{ t('deploy.enableVision') }}</span>
+            </n-space>
           </n-space>
         </n-form>
+      </div>
+    </div>
 
-        <n-alert type="info" :show-icon="false" style="font-size: 12.5px">
-          {{ t('deploy.scheduleTip') }}
-        </n-alert>
-      </n-space>
-    </n-card>
+    <!-- 3. Scheduled Active Window -->
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div class="section-head-left">
+          <n-icon :size="16" style="color: var(--text-muted)"><TimeOutline /></n-icon>
+          <span class="v-surface-title">{{ t('deploy.scheduleSection') }}</span>
+          <span
+            v-if="editCfg.schedule_enabled && currentInst?.schedule_status"
+            class="v-kpi-badge"
+            :class="currentInst.schedule_status.in_window ? 'ok' : 'neutral'"
+          >
+            {{ currentInst.schedule_status.in_window ? t('overview.scheduleInWindow') : t('overview.scheduleSleeping') }}
+            · {{ currentInst.schedule_status.local_time }}
+          </span>
+        </div>
+
+        <n-space align="center" :size="8">
+          <span style="font-size: 12.5px; color: var(--text-secondary)">{{ t('deploy.scheduleEnable') }}</span>
+          <n-switch v-model:value="editCfg.schedule_enabled" />
+        </n-space>
+      </div>
+
+      <div class="v-surface-body">
+        <n-space vertical :size="14">
+          <n-space :size="8" wrap>
+            <n-button size="tiny" secondary @click="applySchedulePreset('daytime')">
+              {{ t('deploy.presetDaytime') }}
+            </n-button>
+            <n-button size="tiny" secondary @click="applySchedulePreset('workday')">
+              {{ t('deploy.presetWorkday') }}
+            </n-button>
+            <n-button size="tiny" secondary @click="applySchedulePreset('night_stop')">
+              {{ t('deploy.presetNightStopOnly') }}
+            </n-button>
+          </n-space>
+
+          <n-form label-placement="top" :disabled="!editCfg.schedule_enabled">
+            <n-grid cols="1 m:3" responsive="screen" :x-gap="16">
+              <n-form-item-gi :label="t('deploy.scheduleStart')">
+                <n-time-picker
+                  v-model:formatted-value="editCfg.schedule_start"
+                  format="HH:mm"
+                  value-format="HH:mm"
+                  style="width: 100%"
+                />
+              </n-form-item-gi>
+
+              <n-form-item-gi :label="t('deploy.scheduleEnd')">
+                <n-time-picker
+                  v-model:formatted-value="editCfg.schedule_end"
+                  format="HH:mm"
+                  value-format="HH:mm"
+                  style="width: 100%"
+                />
+              </n-form-item-gi>
+
+              <n-form-item-gi :label="t('deploy.scheduleTimezone')">
+                <n-select
+                  v-model:value="editCfg.schedule_timezone"
+                  :options="timezoneOptions"
+                  filterable
+                  tag
+                />
+              </n-form-item-gi>
+            </n-grid>
+
+            <n-form-item :label="t('deploy.scheduleDays')">
+              <n-checkbox-group v-model:value="editCfg.schedule_days">
+                <n-space :size="14" wrap>
+                  <n-checkbox v-for="d in weekdayOptions" :key="d.value" :value="d.value" :label="d.label" />
+                </n-space>
+              </n-checkbox-group>
+            </n-form-item>
+
+            <n-space align="center" :size="10">
+              <n-switch v-model:value="editCfg.schedule_auto_start" :disabled="!editCfg.schedule_enabled" />
+              <span>{{ t('deploy.scheduleAutoStart') }}</span>
+            </n-space>
+          </n-form>
+
+          <div class="schedule-note">
+            {{ t('deploy.scheduleTip') }}
+          </div>
+        </n-space>
+      </div>
+    </div>
 
     <!-- HF GGUF Inspector Modal -->
     <n-modal
@@ -857,67 +880,126 @@ function confirmDeleteInstance() {
     >
       <n-data-table :columns="inspectColumns" :data="inspectData?.files || []" size="small" :max-height="380" />
     </n-modal>
-  </n-space>
+  </div>
 </template>
 
 <style scoped>
-.inst-bar {
+.deploy-stack {
   display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+  flex-direction: column;
+  gap: 16px;
 }
 
-.inst-pill {
+.section-head-left {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.meta-chip {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.inst-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inst-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 12px;
-  border-radius: 10px;
-  border: 1.5px solid rgba(128, 128, 128, 0.28);
+  border-radius: 9px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .inst-pill:hover {
-  border-color: #3b82f6;
+  border-color: var(--border-strong);
 }
 
 .inst-pill.active {
-  border-color: #2563eb;
-  background: rgba(37, 99, 235, 0.1);
+  background: var(--bg-surface);
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 1px var(--accent-primary);
 }
 
 .inst-pill-name {
   font-weight: 600;
-  font-size: 13.5px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.inst-pill-gpu {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.inst-pill-phase {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 1180px) {
+  .gpu-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .gpu-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .gpu-tile {
-  border: 1.5px solid rgba(128, 128, 128, 0.28);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
   border-radius: 10px;
-  padding: 12px;
+  padding: 13px 14px;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
   height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .gpu-tile:hover:not(.disabled) {
-  border-color: #3b82f6;
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
 }
 
 .gpu-tile.selected {
-  border-color: #2563eb;
-  box-shadow: 0 0 0 1px #2563eb;
+  background: var(--bg-surface);
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 1px var(--accent-primary);
 }
 
 .gpu-tile.disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   filter: grayscale(1);
   cursor: not-allowed;
-  background: rgba(128, 128, 128, 0.08);
 }
 
 .gpu-tile-head {
@@ -930,16 +1012,47 @@ function confirmDeleteInstance() {
 .gpu-tile-name {
   font-weight: 700;
   font-size: 14px;
+  color: var(--text-primary);
+}
+
+.gpu-vram {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.gpu-dot-ok {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
 }
 
 .gpu-tile-sub {
   font-size: 12px;
-  opacity: 0.78;
+  color: var(--text-secondary);
+}
+
+.gpu-tile-quant {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .gpu-tile-note {
   font-size: 11.5px;
-  opacity: 0.65;
-  margin-top: 2px;
+  color: var(--text-muted);
+  margin-top: auto;
+  padding-top: 3px;
+  line-height: 1.45;
+}
+
+.schedule-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  line-height: 1.55;
 }
 </style>

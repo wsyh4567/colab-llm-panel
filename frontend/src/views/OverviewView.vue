@@ -1,29 +1,35 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { NTag, useMessage, type DataTableColumns } from 'naive-ui'
+import { NTag, useDialog, useMessage, type DataTableColumns } from 'naive-ui'
 import {
+  AddOutline,
+  ArrowForwardOutline,
+  ChatbubblesOutline,
   CodeSlashOutline,
-  CopyOutline,
   CubeOutline,
   FlashOutline,
   HardwareChipOutline,
-  KeyOutline,
   PeopleOutline,
+  PlayOutline,
+  PowerOutline,
   PulseOutline,
   RefreshOutline,
-  ServerOutline,
+  RocketOutline,
   TimeOutline,
 } from '@vicons/ionicons5'
-import { api, type DashboardAnalytics, type RecentRequestItem } from '../api'
+import { api, type DashboardAnalytics, type ModelInstance, type RecentRequestItem } from '../api'
 import {
   accounts,
   apiBaseUrl,
   apiKeys,
+  applySnapshot,
   authenticatedAccounts,
+  busy,
+  getAccountById,
   instances,
+  isInstanceBusy,
   phaseMetaFor,
-  requireApiKey,
   runningInstances,
   state,
 } from '../store'
@@ -34,6 +40,7 @@ import LatencyAndKeyChart from '../components/charts/LatencyAndKeyChart.vue'
 
 const router = useRouter()
 const message = useMessage()
+const dialog = useDialog()
 
 const rangeKey = ref<'1h' | '24h' | '7d' | '30d'>('24h')
 const granularity = ref<'auto' | 'hour' | 'day'>('auto')
@@ -46,6 +53,25 @@ let refreshTimer: number | null = null
 
 const enabledKeys = computed(() => apiKeys.value.filter((k) => k.enabled))
 const summary = computed(() => analytics.value?.summary)
+const totalErrors = computed(
+  () => (summary.value?.status_breakdown?.['4xx'] || 0) + (summary.value?.status_breakdown?.['5xx'] || 0)
+)
+
+const rangeOptions = computed(() =>
+  locale.value === 'zh'
+    ? [
+        { label: '1 小时', value: '1h' as const },
+        { label: '24 小时', value: '24h' as const },
+        { label: '7 天', value: '7d' as const },
+        { label: '30 天', value: '30d' as const },
+      ]
+    : [
+        { label: '1H', value: '1h' as const },
+        { label: '24H', value: '24h' as const },
+        { label: '7D', value: '7d' as const },
+        { label: '30D', value: '30d' as const },
+      ]
+)
 
 function fmtCompact(n?: number | null): string {
   const v = Number(n || 0)
@@ -59,6 +85,14 @@ function fmtDuration(ms?: number | null): string {
   if (v <= 0) return '0 ms'
   if (v >= 1000) return `${(v / 1000).toFixed(2)} s`
   return `${Math.round(v)} ms`
+}
+
+function dotClassFor(phase?: string): string {
+  if (phase === 'running') return 'online'
+  if (phase === 'deploying' || phase === 'starting') return 'busy'
+  if (phase === 'paused' || phase === 'stopping') return 'warn'
+  if (phase === 'error') return 'error'
+  return 'idle'
 }
 
 async function loadAnalytics(silent = false) {
@@ -89,6 +123,39 @@ onBeforeUnmount(() => {
     refreshTimer = null
   }
 })
+
+async function quickAction(inst: ModelInstance, action: 'deploy' | 'start' | 'stop') {
+  busy.value = true
+  try {
+    if (action === 'deploy') {
+      applySnapshot(await api.deployInstance(inst.id, false), false)
+      message.info(
+        locale.value === 'zh' ? `已触发「${inst.name}」部署，可在实时终端查看进度` : `Deploying ${inst.name}...`
+      )
+    } else if (action === 'start') {
+      applySnapshot(await api.startInstance(inst.id), false)
+      message.info(locale.value === 'zh' ? `正在启动「${inst.name}」...` : `Starting ${inst.name}...`)
+    } else if (action === 'stop') {
+      dialog.warning({
+        title: locale.value === 'zh' ? `释放「${inst.name}」GPU？` : `Release GPU for "${inst.name}"?`,
+        content:
+          locale.value === 'zh'
+            ? `将终止 Colab 会话 ${inst.config.session} 并停止计费（0 CU/时）。`
+            : `Stops Colab session ${inst.config.session} and halts billing.`,
+        positiveText: t('common.confirm'),
+        negativeText: t('common.cancel'),
+        onPositiveClick: async () => {
+          applySnapshot(await api.stopInstance(inst.id), false)
+          message.success(locale.value === 'zh' ? '已释放云端 GPU' : 'GPU released')
+        },
+      })
+    }
+  } catch (err: any) {
+    message.error(err.message || 'Action failed')
+  } finally {
+    busy.value = false
+  }
+}
 
 const snippetModelOptions = computed(() =>
   instances.value.map((i) => ({
@@ -164,12 +231,12 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
     title: locale.value === 'zh' ? '时间' : 'Time',
     key: 'ts',
     width: 125,
-    render: (row) => h('span', { class: 'mono tabular', style: 'font-size: 12px; opacity: 0.78' }, row.ts),
+    render: (row) => h('span', { class: 'mono tabular', style: 'font-size: 12px; color: var(--text-muted)' }, row.ts),
   },
   {
     title: locale.value === 'zh' ? '状态' : 'Status',
     key: 'status_code',
-    width: 82,
+    width: 78,
     render: (row) => {
       const type =
         row.status_code >= 500
@@ -177,7 +244,7 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
           : row.status_code >= 400
             ? 'warning'
             : 'success'
-      return h(NTag, { type, size: 'small', round: true, bordered: false }, { default: () => String(row.status_code) })
+      return h(NTag, { type, size: 'small', bordered: false }, { default: () => String(row.status_code) })
     },
   },
   {
@@ -188,21 +255,21 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
     render: (row) => h('code', { class: 'mono', style: 'font-size: 12px' }, row.model),
   },
   {
-    title: locale.value === 'zh' ? 'API 密钥 / 来源' : 'API Key / Source',
+    title: locale.value === 'zh' ? 'API 密钥' : 'API Key',
     key: 'api_key_name',
-    width: 140,
+    width: 135,
     ellipsis: { tooltip: true },
   },
   {
-    title: locale.value === 'zh' ? '接口' : 'Endpoint',
+    title: locale.value === 'zh' ? '接口路径' : 'Endpoint',
     key: 'path',
     width: 165,
-    render: (row) => h('span', { class: 'mono', style: 'font-size: 11.5px; opacity: 0.72' }, row.path),
+    render: (row) => h('span', { class: 'mono', style: 'font-size: 11.5px; color: var(--text-muted)' }, row.path),
   },
   {
-    title: locale.value === 'zh' ? 'Token（输入 / 输出）' : 'Tokens (In / Out)',
+    title: locale.value === 'zh' ? 'Token（入 / 出）' : 'Tokens (In / Out)',
     key: 'total_tokens',
-    width: 155,
+    width: 145,
     render: (row) =>
       h(
         'span',
@@ -213,7 +280,7 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
   {
     title: locale.value === 'zh' ? '耗时 / 速率' : 'Latency / Speed',
     key: 'duration_ms',
-    width: 145,
+    width: 140,
     render: (row) =>
       h(
         'span',
@@ -222,256 +289,327 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
       ),
   },
   {
-    title: locale.value === 'zh' ? '详情' : 'Info',
+    title: locale.value === 'zh' ? '模式 / 错误' : 'Mode / Info',
     key: 'error',
-    minWidth: 140,
+    minWidth: 120,
     ellipsis: { tooltip: true },
     render: (row) =>
       row.error
-        ? h('span', { style: 'color: #ef4444; font-size: 12px' }, row.error)
+        ? h('span', { style: 'color: var(--status-err); font-size: 12px' }, row.error)
         : h(
-            NTag,
-            { size: 'tiny', bordered: false },
-            { default: () => (row.stream ? (locale.value === 'zh' ? '流式' : 'Stream') : (locale.value === 'zh' ? '同步' : 'Sync')) }
+            'span',
+            { style: 'font-size: 11.5px; color: var(--text-muted)' },
+            row.stream ? (locale.value === 'zh' ? '流式 SSE' : 'Stream') : (locale.value === 'zh' ? '同步' : 'Sync')
           ),
   },
 ])
 </script>
 
 <template>
-  <n-space vertical :size="16" v-if="state">
-    <!-- Onboarding prompt only if no account authenticated -->
-    <n-alert v-if="authenticatedAccounts.length === 0" type="info" :title="t('overview.needLoginTitle')">
-      <n-space align="center" justify="space-between" wrap>
-        <span>{{ t('overview.needLoginDesc') }}</span>
-        <n-button size="small" type="primary" @click="router.push({ name: 'accounts' })">
-          <template #icon><n-icon><PeopleOutline /></n-icon></template>
-          {{ t('overview.goAccounts') }}
-        </n-button>
-      </n-space>
-    </n-alert>
-
-    <!-- Row 1: Core Infrastructure & Traffic KPIs (Sub2API Style) -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="14" :y-gap="14">
-      <n-grid-item>
-        <div class="s2-card clickable" @click="router.push({ name: 'keys' })">
-          <div class="s2-icon blue"><n-icon :size="20"><KeyOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? 'API 密钥' : 'API Keys' }}</div>
-            <div class="s2-val tabular">{{ apiKeys.length }}</div>
-            <div class="s2-sub ok">
-              {{ enabledKeys.length }} {{ locale === 'zh' ? '个启用中' : 'active' }} ·
-              {{ requireApiKey ? (locale === 'zh' ? '鉴权开启' : 'Auth ON') : (locale === 'zh' ? '未开启鉴权' : 'Auth OFF') }}
-            </div>
-          </div>
+  <div v-if="state" class="ov-stack">
+    <!-- Onboarding banner only when unauthenticated -->
+    <div v-if="authenticatedAccounts.length === 0" class="v-surface onboard-banner">
+      <div class="onboard-left">
+        <span class="status-dot warn" />
+        <div>
+          <div class="onboard-title">{{ t('overview.needLoginTitle') }}</div>
+          <div class="onboard-desc">{{ t('overview.needLoginDesc') }}</div>
         </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card clickable" @click="router.push({ name: 'accounts' })">
-          <div class="s2-icon violet"><n-icon :size="20"><ServerOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? 'Colab 账号与余额' : 'Accounts & Balance' }}</div>
-            <div class="s2-val tabular">
-              {{ state.cu_balance !== null && state.cu_balance !== undefined ? `${state.cu_balance.toFixed(1)} CU` : '--' }}
-            </div>
-            <div class="s2-sub">
-              <span class="ok">{{ authenticatedAccounts.length }}/{{ accounts.length }} {{ locale === 'zh' ? '在线' : 'signed in' }}</span>
-              <span> · {{ (state.cu_rate || 0).toFixed(2) }} {{ t('common.cuPerHr') }}</span>
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card">
-          <div class="s2-icon emerald"><n-icon :size="20"><PulseOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '今日请求数' : 'Today Requests' }}</div>
-            <div class="s2-val tabular">{{ fmtCompact(summary?.today_requests) }}</div>
-            <div class="s2-sub tabular">
-              {{ locale === 'zh' ? '累计' : 'Total' }} {{ fmtCompact(summary?.total_requests) }} ·
-              {{ locale === 'zh' ? '成功率' : 'OK' }} {{ summary?.today_success_rate ?? 100 }}%
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card clickable" @click="router.push({ name: 'deploy' })">
-          <div class="s2-icon sky"><n-icon :size="20"><HardwareChipOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '在线模型与节点' : 'Online Models' }}</div>
-            <div class="s2-val tabular">{{ runningInstances.length }} / {{ instances.length }}</div>
-            <div class="s2-sub">
-              {{ state.active_gpu || (locale === 'zh' ? '当前待机（0 计费节点）' : 'Standby (0 active VMs)') }}
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-    </n-grid>
-
-    <!-- Row 2: Token, RPM/TPM & Latency KPIs (Sub2API Row 2) -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="14" :y-gap="14">
-      <n-grid-item>
-        <div class="s2-card">
-          <div class="s2-icon amber"><n-icon :size="20"><CubeOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '今日 Token 消耗' : 'Today Tokens' }}</div>
-            <div class="s2-val tabular">{{ fmtCompact(summary?.today_tokens) }}</div>
-            <div class="s2-sub tabular">
-              {{ locale === 'zh' ? '输入' : 'In' }} {{ fmtCompact(summary?.today_prompt_tokens) }} /
-              {{ locale === 'zh' ? '输出' : 'Out' }} {{ fmtCompact(summary?.today_completion_tokens) }}
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card">
-          <div class="s2-icon indigo"><n-icon :size="20"><CubeOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '累计 Token 消耗' : 'Total Tokens' }}</div>
-            <div class="s2-val tabular">{{ fmtCompact(summary?.total_tokens) }}</div>
-            <div class="s2-sub tabular">
-              {{ locale === 'zh' ? '输入' : 'In' }} {{ fmtCompact(summary?.total_prompt_tokens) }} /
-              {{ locale === 'zh' ? '输出' : 'Out' }} {{ fmtCompact(summary?.total_completion_tokens) }}
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card">
-          <div class="s2-icon violet"><n-icon :size="20"><FlashOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '实时吞吐 (RPM / TPM)' : 'Performance (RPM / TPM)' }}</div>
-            <div class="s2-val tabular">
-              {{ summary?.rpm ?? 0 }} <span class="s2-unit">RPM</span>
-            </div>
-            <div class="s2-sub tabular">
-              <strong style="color: #8b5cf6">{{ fmtCompact(summary?.tpm) }}</strong> TPM（{{ locale === 'zh' ? '近 5 分钟均值' : '5m avg' }}）
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-
-      <n-grid-item>
-        <div class="s2-card">
-          <div class="s2-icon rose"><n-icon :size="20"><TimeOutline /></n-icon></div>
-          <div class="s2-body">
-            <div class="s2-label">{{ locale === 'zh' ? '平均响应耗时' : 'Avg Response Time' }}</div>
-            <div class="s2-val tabular">{{ fmtDuration(summary?.avg_duration_ms) }}</div>
-            <div class="s2-sub tabular">
-              P95 {{ fmtDuration(summary?.p95_duration_ms) }} ·
-              <span class="ok">2xx:{{ summary?.status_breakdown?.['2xx'] ?? 0 }}</span> /
-              <span :class="(summary?.status_breakdown?.['4xx'] || 0) + (summary?.status_breakdown?.['5xx'] || 0) > 0 ? 'err' : ''">
-                {{ locale === 'zh' ? '异常' : 'Err' }}:{{ (summary?.status_breakdown?.['4xx'] || 0) + (summary?.status_breakdown?.['5xx'] || 0) }}
-              </span>
-            </div>
-          </div>
-        </div>
-      </n-grid-item>
-    </n-grid>
-
-    <!-- Row 3: Time Range, Granularity & Gateway Quick Copy Bar -->
-    <n-card size="small">
-      <div class="filter-bar">
-        <n-space align="center" :size="10" wrap>
-          <span class="filter-label">{{ locale === 'zh' ? '时间范围' : 'Range' }}</span>
-          <n-radio-group v-model:value="rangeKey" size="small">
-            <n-radio-button value="1h">{{ locale === 'zh' ? '近 1 小时' : '1H' }}</n-radio-button>
-            <n-radio-button value="24h">{{ locale === 'zh' ? '近 24 小时' : '24H' }}</n-radio-button>
-            <n-radio-button value="7d">{{ locale === 'zh' ? '近 7 天' : '7D' }}</n-radio-button>
-            <n-radio-button value="30d">{{ locale === 'zh' ? '近 30 天' : '30D' }}</n-radio-button>
-          </n-radio-group>
-
-          <n-select
-            v-if="rangeKey !== '1h'"
-            v-model:value="granularity"
-            size="small"
-            style="width: 105px"
-            :options="[
-              { label: locale === 'zh' ? '自动粒度' : 'Auto', value: 'auto' },
-              { label: locale === 'zh' ? '按小时' : 'Hourly', value: 'hour' },
-              { label: locale === 'zh' ? '按天' : 'Daily', value: 'day' },
-            ]"
-          />
-
-          <n-button size="small" secondary :loading="chartsLoading" @click="loadAnalytics(false)">
-            <template #icon><n-icon><RefreshOutline /></n-icon></template>
-            {{ locale === 'zh' ? '刷新统计' : 'Refresh' }}
-          </n-button>
-        </n-space>
-
-        <n-space align="center" :size="8" wrap>
-          <n-button size="small" secondary @click="copyText(apiBaseUrl, 'Base URL')">
-            <template #icon><n-icon><CopyOutline /></n-icon></template>
-            <span class="mono">{{ apiBaseUrl }}</span>
-          </n-button>
-          <n-button size="small" secondary @click="openSnippets">
-            <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
-            {{ t('overview.snippets') }}
-          </n-button>
-        </n-space>
       </div>
-    </n-card>
+      <n-button size="small" type="primary" @click="router.push({ name: 'accounts' })">
+        <template #icon><n-icon><PeopleOutline /></n-icon></template>
+        {{ t('overview.goAccounts') }}
+      </n-button>
+    </div>
 
-    <!-- Row 4: 2-Column Charts Grid (Model Distribution Donut + Token/Request Trend) -->
-    <n-grid cols="1 l:2" responsive="screen" :x-gap="16" :y-gap="16">
-      <n-grid-item>
-        <ModelDistributionChart
-          :items="analytics?.model_distribution || []"
-          :loading="chartsLoading"
+    <!-- Top Inline Toolbar (No extra card wrapper) -->
+    <div class="v-page-bar">
+      <div class="toolbar-left">
+        <div class="v-seg">
+          <button
+            v-for="opt in rangeOptions"
+            :key="opt.value"
+            class="v-seg-btn"
+            :class="{ active: rangeKey === opt.value }"
+            @click="rangeKey = opt.value"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+
+        <n-select
+          v-if="rangeKey !== '1h'"
+          v-model:value="granularity"
+          size="small"
+          style="width: 98px"
+          :options="[
+            { label: locale === 'zh' ? '自动粒度' : 'Auto', value: 'auto' },
+            { label: locale === 'zh' ? '按小时' : 'Hourly', value: 'hour' },
+            { label: locale === 'zh' ? '按天' : 'Daily', value: 'day' },
+          ]"
         />
-      </n-grid-item>
-      <n-grid-item>
-        <TokenUsageTrend
-          :trend="analytics?.trend || []"
-          :loading="chartsLoading"
-        />
-      </n-grid-item>
-    </n-grid>
 
-    <!-- Row 5: Full-Width Latency & API Key Usage Chart -->
-    <LatencyAndKeyChart
-      :trend="analytics?.trend || []"
-      :key-dist="analytics?.key_distribution || []"
-      :loading="chartsLoading"
-    />
+        <n-button size="small" secondary :loading="chartsLoading" @click="loadAnalytics(false)">
+          <template #icon><n-icon><RefreshOutline /></n-icon></template>
+          {{ locale === 'zh' ? '刷新' : 'Refresh' }}
+        </n-button>
+      </div>
 
-    <!-- Row 6: Recent Requests Live Status Log -->
-    <n-card size="medium">
-      <template #header>
-        <n-space align="center" :size="10">
-          <span style="font-weight: 600; font-size: 14.5px">
-            {{ locale === 'zh' ? '最近请求状态流水' : 'Recent Request Status Log' }}
+      <div class="toolbar-right">
+        <n-button size="small" secondary @click="openSnippets">
+          <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
+          {{ t('overview.snippets') }}
+        </n-button>
+        <n-button size="small" type="primary" @click="router.push({ name: 'deploy', query: { new: '1' } })">
+          <template #icon><n-icon><AddOutline /></n-icon></template>
+          {{ locale === 'zh' ? '新增模型' : 'New Model' }}
+        </n-button>
+      </div>
+    </div>
+
+    <!-- Row 1: 4 High-Density Precision KPI Cards -->
+    <div class="kpi-grid">
+      <!-- KPI 1: Requests & Success Rate -->
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ locale === 'zh' ? '今日请求量' : 'Today Requests' }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><PulseOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ fmtCompact(summary?.today_requests) }}</div>
+          <span
+            class="v-kpi-badge"
+            :class="(summary?.today_success_rate ?? 100) >= 95 ? 'ok' : 'err'"
+          >
+            {{ summary?.today_success_rate ?? 100 }}% {{ locale === 'zh' ? '成功' : 'OK' }}
           </span>
-          <n-tag size="tiny" round :bordered="false">
-            {{ locale === 'zh' ? `共记录 ${analytics?.recent_requests?.length || 0} 条` : `${analytics?.recent_requests?.length || 0} recent` }}
-          </n-tag>
-        </n-space>
-      </template>
+        </div>
+        <div class="v-kpi-foot tabular">
+          <span>{{ locale === 'zh' ? '累计' : 'Total' }} <strong>{{ fmtCompact(summary?.total_requests) }}</strong></span>
+          <span>
+            2xx:{{ summary?.status_breakdown?.['2xx'] ?? 0 }} ·
+            {{ locale === 'zh' ? '异常' : 'Err' }}:{{ totalErrors }}
+          </span>
+        </div>
+      </div>
 
-      <n-data-table
-        v-if="analytics?.recent_requests?.length"
-        :columns="recentColumns"
-        :data="analytics.recent_requests"
-        size="small"
-        :bordered="false"
-        :scroll-x="960"
-        :pagination="{ pageSize: 10 }"
+      <!-- KPI 2: Token Throughput -->
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ locale === 'zh' ? '今日 Token 消耗' : 'Today Tokens' }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><CubeOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ fmtCompact(summary?.today_tokens) }}</div>
+          <span class="v-kpi-badge neutral">{{ fmtCompact(summary?.tpm) }} TPM</span>
+        </div>
+        <div class="v-kpi-foot tabular">
+          <span>
+            {{ locale === 'zh' ? '入' : 'In' }} <strong>{{ fmtCompact(summary?.today_prompt_tokens) }}</strong> /
+            {{ locale === 'zh' ? '出' : 'Out' }} <strong>{{ fmtCompact(summary?.today_completion_tokens) }}</strong>
+          </span>
+          <span>{{ locale === 'zh' ? '累计' : 'All' }} {{ fmtCompact(summary?.total_tokens) }}</span>
+        </div>
+      </div>
+
+      <!-- KPI 3: Latency & RPM -->
+      <div class="v-kpi">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ locale === 'zh' ? '平均响应延迟' : 'Avg Latency' }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><TimeOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">{{ fmtDuration(summary?.avg_duration_ms) }}</div>
+          <span class="v-kpi-badge neutral">P95 {{ fmtDuration(summary?.p95_duration_ms) }}</span>
+        </div>
+        <div class="v-kpi-foot tabular">
+          <span>{{ locale === 'zh' ? '实时速率' : 'Live Rate' }} <strong>{{ summary?.rpm ?? 0 }} RPM</strong></span>
+          <span>{{ locale === 'zh' ? '近 5 分钟均值' : '5m window' }}</span>
+        </div>
+      </div>
+
+      <!-- KPI 4: Compute Balance & Active GPUs -->
+      <div class="v-kpi clickable" @click="router.push({ name: 'accounts' })">
+        <div class="v-kpi-head">
+          <span class="v-kpi-label">{{ locale === 'zh' ? '算力总额与节点' : 'Compute & Nodes' }}</span>
+          <span class="v-kpi-icon"><n-icon :size="15"><HardwareChipOutline /></n-icon></span>
+        </div>
+        <div class="v-kpi-value-row">
+          <div class="v-kpi-value">
+            <span>{{ state.cu_balance !== null && state.cu_balance !== undefined ? state.cu_balance.toFixed(1) : '--' }}</span>
+            <span class="v-kpi-unit">CU</span>
+          </div>
+          <span class="v-kpi-badge" :class="runningInstances.length > 0 ? 'ok' : 'neutral'">
+            {{ state.active_gpu || (locale === 'zh' ? '待机中' : 'Standby') }}
+          </span>
+        </div>
+        <div class="v-kpi-foot tabular">
+          <span>
+            {{ locale === 'zh' ? '模型' : 'Models' }} <strong>{{ runningInstances.length }}/{{ instances.length }}</strong> ·
+            {{ locale === 'zh' ? '账号' : 'Acct' }} {{ authenticatedAccounts.length }}/{{ accounts.length }}
+          </span>
+          <span>{{ (state.cu_rate || 0).toFixed(2) }} {{ t('common.cuPerHr') }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row 2: Asymmetric 2:1 Hero Analytics -->
+    <div class="hero-charts-grid">
+      <TokenUsageTrend
+        :trend="analytics?.trend || []"
+        :loading="chartsLoading"
+        @open-chat="router.push({ name: 'chat' })"
+        @open-snippets="openSnippets"
       />
-      <n-empty
-        v-else
-        :description="
-          locale === 'zh'
-            ? '暂无 API 请求流水，通过 OpenAI 网关或「在线对话测试」发起调用后将实时记录状态码、Token 与耗时'
-            : 'No request logs yet. Calls via the OpenAI gateway or Chat Playground will appear here.'
-        "
-        style="padding: 26px 0"
+      <ModelDistributionChart
+        :items="analytics?.model_distribution || []"
+        :loading="chartsLoading"
       />
-    </n-card>
+    </div>
+
+    <!-- Row 3: 1:1 Secondary Analytics + Quick Models Control -->
+    <div class="secondary-grid">
+      <LatencyAndKeyChart
+        :trend="analytics?.trend || []"
+        :key-dist="analytics?.key_distribution || []"
+        :loading="chartsLoading"
+      />
+
+      <!-- Quick Models Status & Control Card -->
+      <div class="v-surface models-quick-card">
+        <div class="v-surface-head">
+          <div>
+            <div class="v-surface-title">
+              {{ locale === 'zh' ? '云端模型实例速览' : 'Model Instances' }}
+            </div>
+            <div class="v-surface-sub">
+              {{
+                locale === 'zh'
+                  ? `已配置 ${instances.length} 台 · 运行中 ${runningInstances.length} 台`
+                  : `${runningInstances.length} running of ${instances.length} configured`
+              }}
+            </div>
+          </div>
+          <button class="text-link-btn" @click="router.push({ name: 'deploy' })">
+            <span>{{ locale === 'zh' ? '管理全部' : 'Manage' }}</span>
+            <n-icon :size="13"><ArrowForwardOutline /></n-icon>
+          </button>
+        </div>
+
+        <div class="models-quick-list">
+          <div v-if="!instances.length" class="models-quick-empty">
+            {{ t('overview.emptyModels') }}
+          </div>
+          <div v-for="inst in instances" :key="inst.id" class="mq-row">
+            <div class="mq-left" @click="router.push({ name: 'deploy', query: { instance: inst.id } })">
+              <span class="status-dot" :class="dotClassFor(inst.runtime.phase)" />
+              <div class="mq-info">
+                <div class="mq-name-row">
+                  <span class="mq-name">{{ inst.name }}</span>
+                  <span class="mq-gpu mono">{{ inst.runtime.active_gpu || inst.config.gpu }}</span>
+                </div>
+                <div class="mq-meta mono">
+                  <span>{{ inst.model_alias }}</span>
+                  <span>·</span>
+                  <span>{{ getAccountById(inst.config.account_id)?.name || inst.config.account_id }}</span>
+                  <span>·</span>
+                  <span>ctx {{ inst.config.ctx_size }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="mq-actions">
+              <n-button
+                v-if="inst.runtime.phase === 'running'"
+                size="tiny"
+                secondary
+                @click="router.push({ name: 'chat', query: { instance: inst.id } })"
+              >
+                <template #icon><n-icon><ChatbubblesOutline /></n-icon></template>
+                {{ t('overview.btnChat') }}
+              </n-button>
+
+              <n-button
+                v-else-if="inst.runtime.phase === 'paused'"
+                size="tiny"
+                type="primary"
+                :disabled="busy || isInstanceBusy(inst)"
+                @click="quickAction(inst, 'start')"
+              >
+                <template #icon><n-icon><PlayOutline /></n-icon></template>
+                {{ locale === 'zh' ? '恢复' : 'Start' }}
+              </n-button>
+
+              <n-button
+                v-else
+                size="tiny"
+                type="primary"
+                :disabled="busy || isInstanceBusy(inst)"
+                @click="quickAction(inst, 'deploy')"
+              >
+                <template #icon><n-icon><RocketOutline /></n-icon></template>
+                {{ t('overview.btnDeploy') }}
+              </n-button>
+
+              <n-button
+                v-if="inst.runtime.phase === 'running' || inst.runtime.phase === 'paused'"
+                size="tiny"
+                quaternary
+                type="error"
+                :disabled="busy || isInstanceBusy(inst)"
+                :title="t('overview.btnStop')"
+                @click="quickAction(inst, 'stop')"
+              >
+                <template #icon><n-icon><PowerOutline /></n-icon></template>
+              </n-button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row 4: Recent Requests Live Status Log -->
+    <div class="v-surface">
+      <div class="v-surface-head">
+        <div>
+          <div class="v-surface-title">
+            {{ locale === 'zh' ? '最近请求状态流水' : 'Recent Request Log' }}
+            <span class="count-chip tabular">{{ analytics?.recent_requests?.length || 0 }}</span>
+          </div>
+          <div class="v-surface-sub">
+            {{ locale === 'zh' ? '实时记录 OpenAI 网关与对话工作台的每一次推理调用' : 'Every inference call across the OpenAI gateway & Playground' }}
+          </div>
+        </div>
+
+        <button class="text-link-btn" @click="router.push({ name: 'logs' })">
+          <span>{{ locale === 'zh' ? '打开实时终端' : 'Live Terminal' }}</span>
+          <n-icon :size="13"><ArrowForwardOutline /></n-icon>
+        </button>
+      </div>
+
+      <div v-if="analytics?.recent_requests?.length" class="table-wrap">
+        <n-data-table
+          :columns="recentColumns"
+          :data="analytics.recent_requests"
+          size="small"
+          :bordered="false"
+          :scroll-x="960"
+          :pagination="{ pageSize: 10 }"
+        />
+      </div>
+      <div v-else class="table-empty">
+        <div class="table-empty-title">
+          {{ locale === 'zh' ? '暂无 API 请求流水' : 'No request logs yet' }}
+        </div>
+        <div class="table-empty-desc">
+          {{
+            locale === 'zh'
+              ? '使用外部客户端调用 OpenAI 网关或在「对话工作台」发送测试消息后，将在此实时显示状态码、Token 与耗时。'
+              : 'Calls via the OpenAI gateway or Playground will appear here with status codes, tokens, and latency.'
+          }}
+        </div>
+      </div>
+    </div>
 
     <!-- Integration Snippets Modal -->
     <n-modal
@@ -521,105 +659,241 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
         </n-tabs>
       </n-space>
     </n-modal>
-  </n-space>
+  </div>
 </template>
 
 <style scoped>
-.s2-card {
+.ov-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.onboard-banner {
+  padding: 14px 18px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 14px;
-  padding: 16px 18px;
-  border-radius: 14px;
-  border: 1px solid rgba(128, 128, 128, 0.16);
-  background: var(--n-card-color, #ffffff);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-  height: 100%;
-  transition: transform 0.15s ease, border-color 0.15s ease;
+  flex-wrap: wrap;
 }
 
-.s2-card.clickable {
-  cursor: pointer;
-}
-
-.s2-card.clickable:hover {
-  transform: translateY(-1px);
-  border-color: rgba(37, 99, 235, 0.42);
-}
-
-.s2-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 11px;
+.onboard-left {
   display: flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
+  gap: 12px;
 }
 
-.s2-icon.blue { background: rgba(37, 99, 235, 0.13); color: #3b82f6; }
-.s2-icon.violet { background: rgba(124, 58, 237, 0.13); color: #8b5cf6; }
-.s2-icon.emerald { background: rgba(16, 185, 129, 0.13); color: #10b981; }
-.s2-icon.sky { background: rgba(14, 165, 233, 0.13); color: #0ea5e9; }
-.s2-icon.amber { background: rgba(245, 158, 11, 0.13); color: #f59e0b; }
-.s2-icon.indigo { background: rgba(99, 102, 241, 0.13); color: #6366f1; }
-.s2-icon.rose { background: rgba(244, 63, 94, 0.13); color: #f43f5e; }
+.onboard-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
 
-.s2-body {
-  min-width: 0;
+.onboard-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 4-column KPI grid */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1120px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 2:1 Asymmetric Hero Charts */
+.hero-charts-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+/* 1:1 Secondary Row */
+.secondary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+@media (max-width: 1024px) {
+  .hero-charts-grid,
+  .secondary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.text-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+
+.text-link-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
+/* Models Quick Control */
+.models-quick-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.models-quick-list {
+  display: flex;
+  flex-direction: column;
   flex: 1;
 }
 
-.s2-label {
-  font-size: 12px;
-  opacity: 0.65;
-  font-weight: 500;
+.models-quick-empty {
+  padding: 40px 18px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-muted);
 }
 
-.s2-val {
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.25;
-  margin-top: 2px;
-}
-
-.s2-unit {
-  font-size: 12px;
-  font-weight: 500;
-  opacity: 0.62;
-}
-
-.s2-sub {
-  font-size: 11.5px;
-  opacity: 0.68;
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.s2-sub .ok,
-.s2-sub.ok {
-  color: #10b981;
-  opacity: 1;
-}
-
-.s2-sub .err {
-  color: #ef4444;
-  opacity: 1;
-}
-
-.filter-bar {
+.mq-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border-hairline);
+  transition: background-color 0.14s ease;
 }
 
-.filter-label {
+.mq-row:last-child {
+  border-bottom: none;
+}
+
+.mq-row:hover {
+  background: var(--bg-subtle);
+}
+
+.mq-left {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.mq-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.mq-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mq-name {
   font-size: 13px;
   font-weight: 600;
-  opacity: 0.78;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mq-gpu {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.mq-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mq-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.count-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.table-wrap {
+  padding: 4px 10px 12px;
+}
+
+.table-empty {
+  padding: 36px 20px;
+  text-align: center;
+}
+
+.table-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.table-empty-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 5px;
+  max-width: 460px;
+  margin-left: auto;
+  margin-right: auto;
+  line-height: 1.55;
 }
 </style>
