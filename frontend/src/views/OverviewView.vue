@@ -12,19 +12,24 @@ import {
   LogInOutline,
   LogOutOutline,
   PauseOutline,
+  PeopleOutline,
   PlayOutline,
   PowerOutline,
   RocketOutline,
   SettingsOutline,
+  TimeOutline,
   WarningOutline,
 } from '@vicons/ionicons5'
 import { api, type ModelInstance, type SessionDetail } from '../api'
 import {
+  accounts,
   apiBaseUrl,
   apiKeys,
   applySnapshot,
+  authenticatedAccounts,
   busy,
   fetchStatus,
+  getAccountById,
   gpuPresets,
   instances,
   isInstanceBusy,
@@ -115,10 +120,22 @@ for chunk in resp:
 
 const sessionColumns = computed<DataTableColumns<SessionDetail>>(() => [
   {
+    title: locale.value === 'zh' ? '所属账号' : 'Account',
+    key: 'account_name',
+    render: (row) =>
+      h(
+        NTag,
+        { type: 'default', size: 'small', bordered: false },
+        { default: () => row.account_name || row.account_id || '--' }
+      ),
+  },
+  {
     title: locale.value === 'zh' ? '会话名' : 'Session',
     key: 'name',
     render: (row) => {
-      const bound = instances.value.find((i) => i.config.session === row.name)
+      const bound = instances.value.find(
+        (i) => i.config.session === row.name && (!row.account_id || i.config.account_id === row.account_id)
+      )
       return h(
         NTag,
         { type: bound ? 'primary' : 'default', size: 'small' },
@@ -135,6 +152,11 @@ const sessionColumns = computed<DataTableColumns<SessionDetail>>(() => [
   { title: locale.value === 'zh' ? '规格' : 'Shape', key: 'shape' },
   { title: locale.value === 'zh' ? '节点 ID' : 'Endpoint', key: 'endpoint', ellipsis: { tooltip: true } },
 ])
+
+function isInstAccountAuthed(inst: ModelInstance): boolean {
+  const acc = getAccountById(inst.config.account_id)
+  return Boolean(acc ? acc.runtime.authenticated : state.value?.authenticated)
+}
 
 function formatIdle(sec: number | null): string {
   if (sec === null || sec === undefined) return locale.value === 'zh' ? '未启用' : 'Off'
@@ -364,11 +386,12 @@ async function copyText(val: string, label: string) {
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
+        <n-card size="small" style="cursor: pointer" @click="router.push({ name: 'accounts' })">
           <n-statistic :label="t('overview.kpiBalance')" :value="state.cu_balance ?? '--'">
             <template #suffix v-if="state.cu_balance !== null">CU</template>
           </n-statistic>
           <n-text depth="3" style="font-size: 12px">
+            {{ t('layout.accountsCount', { auth: authenticatedAccounts.length, total: accounts.length }) }} ·
             {{ t('overview.kpiAssignments', { n: state.active_assignments }) }}
           </n-text>
         </n-card>
@@ -424,6 +447,10 @@ async function copyText(val: string, label: string) {
             <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
             {{ t('overview.snippets') }}
           </n-button>
+          <n-button size="small" secondary @click="router.push({ name: 'accounts' })">
+            <template #icon><n-icon><PeopleOutline /></n-icon></template>
+            {{ t('overview.manageAccounts') }}
+          </n-button>
           <n-button size="small" secondary @click="router.push({ name: 'keys' })">
             <template #icon><n-icon><KeyOutline /></n-icon></template>
             {{ t('overview.manageKeys') }}
@@ -464,8 +491,10 @@ async function copyText(val: string, label: string) {
                 <span class="meta-val" :title="inst.config.hf_repo">{{ inst.config.hf_repo }}</span>
               </div>
               <div class="meta-row">
-                <span class="meta-label">Session / Port:</span>
-                <span class="meta-val mono">{{ inst.config.session }} · :{{ inst.tunnel_port }}</span>
+                <span class="meta-label">Account / Session:</span>
+                <span class="meta-val mono">
+                  {{ inst.account_name || inst.config.account_id }} · {{ inst.config.session }} · :{{ inst.tunnel_port }}
+                </span>
               </div>
               <div class="meta-row">
                 <span class="meta-label">Spec / Calls:</span>
@@ -475,6 +504,21 @@ async function copyText(val: string, label: string) {
                   {{ inst.runtime.total_api_requests }} req ·
                   idle {{ formatIdle(inst.idle_remaining_seconds) }}
                 </span>
+              </div>
+              <div v-if="inst.config.schedule_enabled" class="meta-row">
+                <span class="meta-label">
+                  <n-icon :size="12" style="vertical-align: -1px"><TimeOutline /></n-icon>
+                  {{ locale === 'zh' ? '定时:' : 'Schedule:' }}
+                </span>
+                <n-tag
+                  size="tiny"
+                  round
+                  :bordered="false"
+                  :type="inst.schedule_status?.in_window ? 'success' : 'default'"
+                >
+                  {{ inst.config.schedule_start }}–{{ inst.config.schedule_end }}
+                  ({{ inst.schedule_status?.in_window ? t('overview.scheduleInWindow') : t('overview.scheduleSleeping') }})
+                </n-tag>
               </div>
             </div>
 
@@ -488,7 +532,7 @@ async function copyText(val: string, label: string) {
                 size="tiny"
                 type="primary"
                 :loading="actionBusyId === inst.id"
-                :disabled="!state.authenticated || isInstanceBusy(inst)"
+                :disabled="!isInstAccountAuthed(inst) || isInstanceBusy(inst)"
                 @click="handleInstanceDeploy(inst)"
               >
                 <template #icon><n-icon><RocketOutline /></n-icon></template>
@@ -501,7 +545,7 @@ async function copyText(val: string, label: string) {
                 type="success"
                 secondary
                 :loading="actionBusyId === inst.id"
-                :disabled="!state.authenticated || isInstanceBusy(inst)"
+                :disabled="!isInstAccountAuthed(inst) || isInstanceBusy(inst)"
                 @click="handleInstanceStart(inst)"
               >
                 <template #icon><n-icon><PlayOutline /></n-icon></template>
@@ -545,7 +589,7 @@ async function copyText(val: string, label: string) {
                 size="tiny"
                 secondary
                 :loading="actionBusyId === inst.id"
-                :disabled="!state.authenticated"
+                :disabled="!isInstAccountAuthed(inst)"
                 @click="handleInstanceReconnect(inst)"
               >
                 <template #icon><n-icon><LinkOutline /></n-icon></template>
@@ -567,7 +611,7 @@ async function copyText(val: string, label: string) {
                 type="error"
                 secondary
                 :loading="actionBusyId === inst.id"
-                :disabled="!state.authenticated"
+                :disabled="!isInstAccountAuthed(inst)"
                 @click="confirmStopInstance(inst)"
               >
                 <template #icon><n-icon><PowerOutline /></n-icon></template>
@@ -582,7 +626,11 @@ async function copyText(val: string, label: string) {
     <!-- Colab Account & Cloud Sessions -->
     <n-card :title="t('overview.accountTitle')" size="medium">
       <template #header-extra>
-        <n-space :size="8">
+        <n-space :size="8" wrap>
+          <n-button size="small" secondary @click="router.push({ name: 'accounts' })">
+            <template #icon><n-icon><PeopleOutline /></n-icon></template>
+            {{ t('overview.manageAccounts') }} ({{ authenticatedAccounts.length }}/{{ accounts.length }})
+          </n-button>
           <n-button
             v-if="state.authenticated && state.active_assignments > 0"
             size="small"
@@ -594,11 +642,11 @@ async function copyText(val: string, label: string) {
             <template #icon><n-icon><WarningOutline /></n-icon></template>
             {{ t('overview.stopAll') }}
           </n-button>
-          <n-button v-if="state.authenticated" size="small" quaternary type="error" @click="confirmLogout">
+          <n-button v-if="state.authenticated && accounts.length === 1" size="small" quaternary type="error" @click="confirmLogout">
             <template #icon><n-icon><LogOutOutline /></n-icon></template>
             {{ t('overview.logout') }}
           </n-button>
-          <n-button v-else size="small" type="primary" :loading="oauthLoading" @click="handleOAuthStart">
+          <n-button v-else-if="!state.authenticated" size="small" type="primary" :loading="oauthLoading" @click="handleOAuthStart">
             <template #icon><n-icon><LogInOutline /></n-icon></template>
             {{ t('overview.oauthLogin') }}
           </n-button>
@@ -606,6 +654,24 @@ async function copyText(val: string, label: string) {
       </template>
 
       <n-space vertical :size="14">
+        <div v-if="accounts.length > 0" class="acct-strip">
+          <div
+            v-for="acc in accounts"
+            :key="acc.id"
+            class="acct-pill"
+            @click="router.push({ name: 'accounts' })"
+          >
+            <n-tag :type="acc.runtime.authenticated ? 'success' : 'default'" size="tiny" round>
+              {{ acc.runtime.authenticated ? t('accounts.authed') : t('accounts.unauthed') }}
+            </n-tag>
+            <span class="acct-pill-name">{{ acc.name }}</span>
+            <span v-if="acc.email" class="acct-pill-sub mono">{{ acc.email }}</span>
+            <span class="acct-pill-bal">
+              {{ acc.runtime.cu_balance !== null && acc.runtime.cu_balance !== undefined ? `${acc.runtime.cu_balance.toFixed(2)} CU` : '--' }}
+            </span>
+          </div>
+        </div>
+
         <n-alert v-if="oauthUrl" type="info" :title="t('overview.oauthTitle')">
           <n-space vertical :size="8">
             <a :href="oauthUrl" target="_blank" rel="noopener noreferrer" style="word-break: break-all">
@@ -770,5 +836,41 @@ async function copyText(val: string, label: string) {
   font-size: 12.5px;
   line-height: 1.5;
   margin: 0;
+}
+
+.acct-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.acct-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  cursor: pointer;
+  font-size: 12.5px;
+  transition: border-color 0.15s ease;
+}
+
+.acct-pill:hover {
+  border-color: #3b82f6;
+}
+
+.acct-pill-name {
+  font-weight: 600;
+}
+
+.acct-pill-sub {
+  opacity: 0.65;
+  font-size: 11.5px;
+}
+
+.acct-pill-bal {
+  font-weight: 700;
+  color: #18a058;
 }
 </style>

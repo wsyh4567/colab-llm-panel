@@ -14,12 +14,14 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -28,6 +30,7 @@ REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
 STATE_FILE = DATA_DIR / "panel_state.json"
 BIN_CACHE_DIR = DATA_DIR / "bin_cache"
+ACCOUNTS_DIR = DATA_DIR / "accounts"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 INTERNAL_TUNNEL_PORT = int(os.environ.get("INTERNAL_TUNNEL_PORT", "18089"))
@@ -141,6 +144,72 @@ def _allocate_tunnel_port(used_ports: set[int]) -> int:
     while port in used_ports or port in _RESERVED_PORTS:
         port += 1
     return port
+
+
+def _parse_hhmm(raw: str, default_min: int) -> int:
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", raw or "")
+    if not m:
+        return default_min
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return default_min
+
+
+def _resolve_tz(tz_name: str) -> timezone | ZoneInfo:
+    name = (tz_name or "Asia/Shanghai").strip()
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        if name == "Asia/Shanghai":
+            return timezone(timedelta(hours=8))
+        return timezone.utc
+
+
+def evaluate_schedule_window(
+    cfg: "DeployConfig", now_utc: datetime | None = None
+) -> dict[str, Any]:
+    """Evaluate whether a model instance is currently inside its scheduled active window."""
+    tz = _resolve_tz(cfg.schedule_timezone)
+    now_local = (now_utc or datetime.now(timezone.utc)).astimezone(tz)
+    cur_min = now_local.hour * 60 + now_local.minute
+    start_min = _parse_hhmm(cfg.schedule_start, 9 * 60)
+    end_min = _parse_hhmm(cfg.schedule_end, 23 * 60)
+    days = set(cfg.schedule_days or [1, 2, 3, 4, 5, 6, 7])
+    today_wd = now_local.isoweekday()  # 1=Mon .. 7=Sun
+    yesterday_wd = 7 if today_wd == 1 else today_wd - 1
+
+    if start_min == end_min:
+        in_window = today_wd in days
+        window_date = now_local.strftime("%Y-%m-%d")
+    elif start_min < end_min:
+        # Normal daytime window, e.g. 09:00 -> 23:00
+        in_window = (today_wd in days) and (start_min <= cur_min < end_min)
+        window_date = now_local.strftime("%Y-%m-%d")
+    else:
+        # Overnight cross-midnight window, e.g. 22:00 -> 06:00
+        if cur_min >= start_min:
+            in_window = today_wd in days
+            window_date = now_local.strftime("%Y-%m-%d")
+        elif cur_min < end_min:
+            in_window = yesterday_wd in days
+            window_date = (now_local - timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            in_window = False
+            window_date = now_local.strftime("%Y-%m-%d")
+
+    window_key = f"{window_date}|{cfg.schedule_start}-{cfg.schedule_end}"
+    return {
+        "enabled": bool(cfg.schedule_enabled),
+        "in_window": bool(in_window),
+        "window_key": window_key,
+        "local_time": now_local.strftime("%H:%M"),
+        "local_weekday": today_wd,
+        "timezone": cfg.schedule_timezone or "Asia/Shanghai",
+        "start": cfg.schedule_start,
+        "end": cfg.schedule_end,
+        "auto_start": bool(cfg.schedule_auto_start),
+    }
 
 
 GPU_PRESETS: dict[str, dict[str, Any]] = {
@@ -316,6 +385,7 @@ CTX_PRESETS = [
 
 @dataclass
 class DeployConfig:
+    account_id: str = "default"
     session: str = "colab-llm"
     gpu: str = "L4"
     hf_repo: str = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -329,6 +399,13 @@ class DeployConfig:
     api_key: str = ""  # legacy single-key field kept for backward compatibility
     hf_token: str = ""
     idle_stop_minutes: int = 0  # 0 = disabled
+    # Scheduled active window (e.g. daytime-only auto-start / nighttime auto-release GPU)
+    schedule_enabled: bool = False
+    schedule_start: str = "09:00"
+    schedule_end: str = "23:00"
+    schedule_days: list[int] = field(default_factory=lambda: [1, 2, 3, 4, 5, 6, 7])
+    schedule_timezone: str = "Asia/Shanghai"
+    schedule_auto_start: bool = True
 
 
 @dataclass
@@ -372,6 +449,8 @@ class ModelInstance:
     _deploy_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
     _tunnel_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
     _tunnel_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
+    _manual_stopped_window_key: str = field(default="", repr=False, compare=False)
+    _schedule_retry_after_ts: float = field(default=0.0, repr=False, compare=False)
 
     def idle_remaining_seconds(self) -> int | None:
         idle_min = self.config.idle_stop_minutes
@@ -395,16 +474,70 @@ class ModelInstance:
             "deploy_summary": self.runtime.deploy_summary,
         }
 
-    def to_snapshot_dict(self) -> dict[str, Any]:
+    def to_snapshot_dict(self, *, account_name: str = "") -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "model_alias": self.model_alias,
+            "account_id": self.config.account_id,
+            "account_name": account_name or self.config.account_id,
             "tunnel_port": self.tunnel_port,
             "created_at": self.created_at,
             "config": asdict(self.config),
             "runtime": asdict(self.runtime),
             "idle_remaining_seconds": self.idle_remaining_seconds(),
+            "schedule_status": evaluate_schedule_window(self.config),
+        }
+
+
+@dataclass
+class AccountRuntime:
+    authenticated: bool = False
+    oauth_pending: bool = False
+    oauth_url: str = ""
+    cu_balance: float | None = None
+    cu_rate: float | None = None
+    active_assignments: int = 0
+    sessions: list[str] = field(default_factory=list)
+    sessions_detail: list[dict[str, str]] = field(default_factory=list)
+    gpu_availability: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gpu_checked_at: str = ""
+    last_error: str = ""
+    updated_at: str = ""
+
+
+@dataclass
+class ColabAccount:
+    id: str
+    name: str
+    home_dir: str
+    email: str = ""
+    note: str = ""
+    created_at: str = ""
+    runtime: AccountRuntime = field(default_factory=AccountRuntime)
+    _oauth_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "email": self.email,
+            "note": self.note,
+            "home_dir": self.home_dir,
+            "created_at": self.created_at,
+        }
+
+    def to_snapshot_dict(self, *, is_default: bool = False, instance_count: int = 0) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "email": self.email,
+            "note": self.note,
+            "home_dir": self.home_dir,
+            "created_at": self.created_at,
+            "is_default": is_default,
+            "instance_count": instance_count,
+            "runtime": asdict(self.runtime),
         }
 
 
@@ -437,6 +570,8 @@ class ColabServiceController:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.state = RuntimeState(updated_at=self._now_iso())
 
+        self.accounts: dict[str, ColabAccount] = {}
+        self.default_account_id: str = "default"
         self.instances: dict[str, ModelInstance] = {}
         self.default_instance_id: str = ""
         self.api_keys: list[ApiKeyRecord] = []
@@ -445,7 +580,6 @@ class ColabServiceController:
         self._logs: deque[dict[str, str]] = deque(maxlen=1000)
         self._subscribers: set[asyncio.Queue[dict[str, str]]] = set()
 
-        self._oauth_proc: asyncio.subprocess.Process | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._usage_dirty_count: int = 0
 
@@ -487,6 +621,115 @@ class ColabServiceController:
             raise KeyError("尚未创建任何模型实例，请先新建一个模型实例。")
         return inst
 
+    def _default_home_dir(self) -> str:
+        return os.environ.get("HOME") or str(Path.home())
+
+    def get_account(self, account_id: str | None = None) -> ColabAccount:
+        if account_id:
+            acc = self.accounts.get(account_id)
+            if acc is None:
+                raise KeyError(f"Colab 账号不存在: {account_id}")
+            return acc
+        if self.default_account_id and self.default_account_id in self.accounts:
+            return self.accounts[self.default_account_id]
+        if self.accounts:
+            first_id = next(iter(self.accounts))
+            self.default_account_id = first_id
+            return self.accounts[first_id]
+        raise KeyError("尚未配置任何 Colab 账号。")
+
+    def _account_name(self, account_id: str) -> str:
+        acc = self.accounts.get(account_id)
+        return acc.name if acc else account_id
+
+    def _instance_snapshot(self, inst: ModelInstance) -> dict[str, Any]:
+        return inst.to_snapshot_dict(account_name=self._account_name(inst.config.account_id))
+
+    def list_accounts(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for inst in self.instances.values():
+            counts[inst.config.account_id] = counts.get(inst.config.account_id, 0) + 1
+        return {
+            "default_account_id": self.default_account_id,
+            "accounts": [
+                acc.to_snapshot_dict(
+                    is_default=(acc.id == self.default_account_id),
+                    instance_count=counts.get(acc.id, 0),
+                )
+                for acc in self.accounts.values()
+            ],
+        }
+
+    def create_account(self, *, name: str, note: str = "", email: str = "") -> ColabAccount:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("账号名称不能为空")
+        acc_id = f"acc_{secrets.token_hex(4)}"
+        home_dir = str((ACCOUNTS_DIR / acc_id).resolve())
+        Path(home_dir).mkdir(parents=True, exist_ok=True)
+        acc = ColabAccount(
+            id=acc_id,
+            name=clean_name,
+            email=email.strip(),
+            note=note.strip(),
+            home_dir=home_dir,
+            created_at=self._now_iso(),
+            runtime=AccountRuntime(updated_at=self._now_iso()),
+        )
+        self.accounts[acc_id] = acc
+        if not self.default_account_id or self.default_account_id not in self.accounts:
+            self.default_account_id = acc_id
+        self._save_state()
+        self._sync_aggregate_state()
+        self.emit_log(f"Created Colab account '{acc.name}' ({acc.id}).")
+        return acc
+
+    def update_account(self, account_id: str, patch: dict[str, Any]) -> ColabAccount:
+        acc = self.get_account(account_id)
+        if "name" in patch and patch["name"] is not None:
+            clean_name = str(patch["name"]).strip()
+            if not clean_name:
+                raise ValueError("账号名称不能为空")
+            acc.name = clean_name
+        if "email" in patch and patch["email"] is not None:
+            acc.email = str(patch["email"]).strip()
+        if "note" in patch and patch["note"] is not None:
+            acc.note = str(patch["note"]).strip()
+        if patch.get("set_default"):
+            self.default_account_id = acc.id
+        acc.runtime.updated_at = self._now_iso()
+        self._save_state()
+        self._sync_aggregate_state()
+        self.emit_log(f"Updated Colab account '{acc.name}' ({acc.id}).")
+        return acc
+
+    async def delete_account(self, account_id: str) -> dict[str, Any]:
+        acc = self.get_account(account_id)
+        if len(self.accounts) <= 1:
+            raise ValueError("至少需要保留 1 个 Colab 账号，不能删除最后一个账号。")
+        bound = [inst.name for inst in self.instances.values() if inst.config.account_id == acc.id]
+        if bound:
+            raise ValueError(
+                f"账号「{acc.name}」仍绑定了模型实例（{', '.join(bound)}），请先切换这些模型的绑定账号或删除对应实例。"
+            )
+        if acc._oauth_proc and acc._oauth_proc.returncode is None:
+            acc._oauth_proc.kill()
+            await acc._oauth_proc.wait()
+        self.accounts.pop(acc.id, None)
+        if self.default_account_id == acc.id:
+            self.default_account_id = next(iter(self.accounts))
+        # Clean up isolated account directory ONLY if inside ACCOUNTS_DIR (never touch /data/home)
+        try:
+            acc_path = Path(acc.home_dir).resolve()
+            if ACCOUNTS_DIR.resolve() in acc_path.parents and acc_path.exists():
+                shutil.rmtree(acc_path, ignore_errors=True)
+        except Exception:
+            pass
+        self._save_state()
+        self._sync_aggregate_state()
+        self.emit_log(f"Deleted Colab account '{acc.name}' ({acc.id}).", level="warn")
+        return self.snapshot()
+
     def _load_state(self) -> None:
         valid_cfg_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
         valid_key_fields = {f.name for f in ApiKeyRecord.__dataclass_fields__.values()}
@@ -496,6 +739,41 @@ class ColabServiceController:
                 raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             except Exception:
                 raw = {}
+
+        # Load Colab accounts (v3) or auto-migrate existing primary HOME as 'default' (zero re-login)
+        accounts_migrated = False
+        if isinstance(raw.get("accounts"), list) and raw["accounts"]:
+            for item in raw["accounts"]:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                acc_id = str(item["id"]).strip()
+                home_dir = str(item.get("home_dir") or "").strip()
+                if not home_dir:
+                    home_dir = self._default_home_dir() if acc_id == "default" else str((ACCOUNTS_DIR / acc_id).resolve())
+                self.accounts[acc_id] = ColabAccount(
+                    id=acc_id,
+                    name=str(item.get("name") or ("主账号" if acc_id == "default" else acc_id)),
+                    email=str(item.get("email") or ""),
+                    note=str(item.get("note") or ""),
+                    home_dir=home_dir,
+                    created_at=str(item.get("created_at") or self._now_iso()),
+                    runtime=AccountRuntime(updated_at=self._now_iso()),
+                )
+            self.default_account_id = str(raw.get("default_account_id") or "")
+        if not self.accounts:
+            self.accounts["default"] = ColabAccount(
+                id="default",
+                name="主账号",
+                email="",
+                note="默认 Colab 账号（保留既有登录态）",
+                home_dir=self._default_home_dir(),
+                created_at=self._now_iso(),
+                runtime=AccountRuntime(updated_at=self._now_iso()),
+            )
+            self.default_account_id = "default"
+            accounts_migrated = True
+        elif self.default_account_id not in self.accounts:
+            self.default_account_id = "default" if "default" in self.accounts else next(iter(self.accounts))
 
         # Load API keys (v2)
         if isinstance(raw.get("api_keys"), list):
@@ -513,6 +791,8 @@ class ColabServiceController:
                     continue
                 cfg_data = item.get("config") or {}
                 cfg = DeployConfig(**{k: v for k, v in cfg_data.items() if k in valid_cfg_keys})
+                if not cfg.account_id or cfg.account_id not in self.accounts:
+                    cfg.account_id = self.default_account_id
                 inst_id = _slugify_id(str(item.get("id") or cfg.session), fallback="colab-llm")
                 while inst_id in self.instances:
                     inst_id = f"{inst_id}-{len(self.instances) + 1}"
@@ -546,10 +826,13 @@ class ColabServiceController:
                 cfg = DeployConfig(**{k: v for k, v in cfg_data.items() if k in valid_cfg_keys})
             else:
                 cfg = DeployConfig(
+                    account_id=self.default_account_id,
                     session=os.environ.get("DEFAULT_SESSION", "colab-llm"),
                     gpu=os.environ.get("DEFAULT_GPU", "L4"),
                     api_key=os.environ.get("GATEWAY_API_KEY", ""),
                 )
+            if not cfg.account_id or cfg.account_id not in self.accounts:
+                cfg.account_id = self.default_account_id
             inst_id = _slugify_id(cfg.session, fallback="colab-llm")
             port = _allocate_tunnel_port(used_ports)
             inst = ModelInstance(
@@ -596,13 +879,15 @@ class ColabServiceController:
                 self.require_api_key = True
                 migrated = True
 
-        if migrated or not STATE_FILE.exists():
+        if migrated or accounts_migrated or not STATE_FILE.exists():
             self._save_state()
 
     def _save_state(self) -> None:
         primary = self._primary_instance()
         payload = {
-            "version": 2,
+            "version": 3,
+            "default_account_id": self.default_account_id,
+            "accounts": [acc.to_persisted_dict() for acc in self.accounts.values()],
             "default_instance_id": self.default_instance_id,
             "require_api_key": self.require_api_key,
             "api_keys": [asdict(k) for k in self.api_keys],
@@ -617,7 +902,32 @@ class ColabServiceController:
         self._save_state()
 
     def _sync_aggregate_state(self) -> None:
-        """Keep top-level RuntimeState coherent across multiple running model instances."""
+        """Keep top-level RuntimeState coherent across multiple Colab accounts & model instances."""
+        all_accounts = list(self.accounts.values())
+        default_acc = self.accounts.get(self.default_account_id) or (all_accounts[0] if all_accounts else None)
+
+        self.state.authenticated = any(a.runtime.authenticated for a in all_accounts)
+        if default_acc is not None:
+            self.state.oauth_pending = default_acc.runtime.oauth_pending
+            self.state.oauth_url = default_acc.runtime.oauth_url
+            self.state.gpu_availability = dict(default_acc.runtime.gpu_availability)
+            self.state.gpu_checked_at = default_acc.runtime.gpu_checked_at
+
+        balances = [a.runtime.cu_balance for a in all_accounts if a.runtime.authenticated and a.runtime.cu_balance is not None]
+        rates = [a.runtime.cu_rate for a in all_accounts if a.runtime.authenticated and a.runtime.cu_rate is not None]
+        self.state.cu_balance = round(sum(balances), 2) if balances else None
+        self.state.cu_rate = round(sum(rates), 2) if rates else (0.0 if self.state.authenticated else None)
+        self.state.active_assignments = sum(a.runtime.active_assignments for a in all_accounts if a.runtime.authenticated)
+
+        all_sessions: list[str] = []
+        all_details: list[dict[str, str]] = []
+        for acc in all_accounts:
+            if acc.runtime.authenticated:
+                all_sessions.extend(acc.runtime.sessions)
+                all_details.extend(acc.runtime.sessions_detail)
+        self.state.sessions = all_sessions
+        self.state.sessions_detail = all_details
+
         all_insts = list(self.instances.values())
         running = [i for i in all_insts if i.runtime.phase == "running"]
         deploying = [i for i in all_insts if i.runtime.phase in ("deploying", "starting")]
@@ -838,12 +1148,13 @@ class ColabServiceController:
     # ------------------------------------------------------------------
     # Multi-Model Instance CRUD & Routing
     # ------------------------------------------------------------------
-    def _ensure_unique_session(self, desired: str, *, exclude_id: str = "") -> str:
+    def _ensure_unique_session(self, desired: str, *, account_id: str = "", exclude_id: str = "") -> str:
         base = _slugify_id(desired, fallback="colab-llm")
+        target_acc = account_id or self.default_account_id
         used = {
             inst.config.session.lower()
             for inst in self.instances.values()
-            if inst.id != exclude_id
+            if inst.id != exclude_id and inst.config.account_id == target_acc
         }
         if base.lower() not in used:
             return base
@@ -871,11 +1182,18 @@ class ColabServiceController:
         cfg_patch = payload.get("config") if isinstance(payload.get("config"), dict) else payload
         cfg = DeployConfig(**{k: v for k, v in cfg_patch.items() if k in valid_cfg_keys and v is not None})
         cfg.api_key = ""  # Managed via multi-API-key store
+        if not cfg.account_id:
+            cfg.account_id = self.default_account_id
+        if cfg.account_id not in self.accounts:
+            raise ValueError(f"绑定的 Colab 账号不存在: {cfg.account_id}")
 
         raw_session = str(cfg.session or "").strip()
-        if not raw_session or any(i.config.session.lower() == raw_session.lower() for i in self.instances.values()):
+        if not raw_session or any(
+            i.config.account_id == cfg.account_id and i.config.session.lower() == raw_session.lower()
+            for i in self.instances.values()
+        ):
             base_sess = raw_session or f"colab-{_derive_model_alias(cfg.hf_repo, 'llm')[:20]}"
-            cfg.session = self._ensure_unique_session(base_sess)
+            cfg.session = self._ensure_unique_session(base_sess, account_id=cfg.account_id)
 
         desired_id = _slugify_id(str(payload.get("id") or cfg.session), fallback="model")
         inst_id = desired_id
@@ -906,7 +1224,7 @@ class ColabServiceController:
         self._save_state()
         self._sync_aggregate_state()
         self.emit_log(
-            f"Created model instance '{inst.name}' (id={inst.id}, model={inst.model_alias}, session={inst.config.session}, GPU={inst.config.gpu}, tunnel=127.0.0.1:{inst.tunnel_port}).",
+            f"Created model instance '{inst.name}' (id={inst.id}, account={self._account_name(inst.config.account_id)}, model={inst.model_alias}, session={inst.config.session}, GPU={inst.config.gpu}, tunnel=127.0.0.1:{inst.tunnel_port}).",
             instance_id=inst.id,
         )
         return inst
@@ -916,18 +1234,37 @@ class ColabServiceController:
         cfg_patch = patch.get("config") if isinstance(patch.get("config"), dict) else patch
         valid_cfg_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
 
+        target_account_id = inst.config.account_id
+        if "account_id" in cfg_patch and cfg_patch["account_id"] is not None:
+            cand_acc = str(cfg_patch["account_id"]).strip()
+            if cand_acc not in self.accounts:
+                raise ValueError(f"绑定的 Colab 账号不存在: {cand_acc}")
+            target_account_id = cand_acc
+
+        target_session = inst.config.session
         if "session" in cfg_patch and cfg_patch["session"] is not None:
-            new_sess = _slugify_id(str(cfg_patch["session"]), fallback=inst.config.session)
-            if any(
-                other.id != inst.id and other.config.session.lower() == new_sess.lower()
-                for other in self.instances.values()
-            ):
-                raise ValueError(f"Colab 会话名 '{new_sess}' 已被其他模型实例占用，请更换会话名。")
-            inst.config.session = new_sess
+            target_session = _slugify_id(str(cfg_patch["session"]), fallback=inst.config.session)
+
+        if any(
+            other.id != inst.id
+            and other.config.account_id == target_account_id
+            and other.config.session.lower() == target_session.lower()
+            for other in self.instances.values()
+        ):
+            raise ValueError(
+                f"同一账号下的 Colab 会话名 '{target_session}' 已被其他模型实例占用，请更换会话名。"
+            )
+        inst.config.account_id = target_account_id
+        inst.config.session = target_session
 
         for k, v in cfg_patch.items():
-            if k in valid_cfg_keys and k not in ("session", "api_key") and v is not None:
+            if k in valid_cfg_keys and k not in ("session", "account_id", "api_key") and v is not None:
                 setattr(inst.config, k, v)
+
+        # Updating schedule settings clears manual-stop suppression so new schedule takes effect
+        if any(k.startswith("schedule_") for k in cfg_patch):
+            inst._manual_stopped_window_key = ""
+            inst._schedule_retry_after_ts = 0.0
 
         if "name" in patch and patch["name"] is not None:
             clean_name = str(patch["name"]).strip()
@@ -950,17 +1287,23 @@ class ColabServiceController:
 
     async def delete_instance(self, instance_id: str) -> dict[str, Any]:
         inst = self.get_instance(instance_id)
+        acc = self.get_account(inst.config.account_id)
         await self._cancel_active_deploy(inst)
         async with inst._op_lock:
             await self._stop_tunnel(inst)
             colab = self._colab_bin()
-            if inst.config.session in self.state.sessions and (shutil.which(colab) or Path(colab).exists()):
+            if inst.config.session in acc.runtime.sessions and (shutil.which(colab) or Path(colab).exists()):
                 self.emit_log(
                     f"Stopping Colab VM '{inst.config.session}' before removing instance '{inst.name}'...",
                     level="warn",
                     instance_id=inst.id,
                 )
-                await self._run_streaming([colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst)
+                await self._run_streaming(
+                    [colab, "stop", "-s", inst.config.session],
+                    instance_id=inst.id,
+                    inst=inst,
+                    account=acc,
+                )
             self.instances.pop(inst.id, None)
             if self.default_instance_id == inst.id:
                 self.default_instance_id = next(iter(self.instances), "")
@@ -968,7 +1311,7 @@ class ColabServiceController:
             self._sync_aggregate_state()
             self.emit_log(f"Deleted model instance '{inst.name}' ({inst.id}).", level="warn", instance_id=inst.id)
         try:
-            await self.refresh_status()
+            await self.refresh_account(acc.id)
         except Exception:
             pass
         return self.snapshot()
@@ -1019,16 +1362,39 @@ class ColabServiceController:
             return str(fallback)
         return "colab"
 
-    def _base_env(self) -> dict[str, str]:
+    def _account_home(self, account: ColabAccount | None = None) -> Path:
+        acc = account or self.get_account()
+        home = Path(acc.home_dir)
+        home.mkdir(parents=True, exist_ok=True)
+        return home
+
+    def _account_env(self, account: ColabAccount | None = None) -> dict[str, str]:
+        acc = account or self.get_account()
+        acc_home = self._account_home(acc)
+        cfg_dir = acc_home / ".config"
+        data_dir = acc_home / ".local" / "share"
+        cache_dir = acc_home / ".cache"
+        for d in (cfg_dir, data_dir, cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
         env = os.environ.copy()
-        local_bin = str(Path.home() / ".local" / "bin")
-        env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
+        base_local_bin = str(Path.home() / ".local" / "bin")
+        acc_local_bin = str(acc_home / ".local" / "bin")
+        env["PATH"] = f"{acc_local_bin}{os.pathsep}{base_local_bin}{os.pathsep}{env.get('PATH', '')}"
+        env["HOME"] = str(acc_home)
+        env["XDG_CONFIG_HOME"] = str(cfg_dir)
+        env["XDG_DATA_HOME"] = str(data_dir)
+        env["XDG_CACHE_HOME"] = str(cache_dir)
         env["PYTHONUNBUFFERED"] = "1"
         env.setdefault("PYTHON_KEYRING_BACKEND", "keyrings.alt.file.PlaintextKeyring")
         return env
 
-    def _ensure_ssh_key(self) -> Path:
-        ssh_dir = Path.home() / ".ssh"
+    def _base_env(self) -> dict[str, str]:
+        return self._account_env(self.get_account())
+
+    def _ensure_ssh_key(self, account: ColabAccount | None = None) -> Path:
+        acc = account or self.get_account()
+        ssh_dir = self._account_home(acc) / ".ssh"
         ssh_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(ssh_dir, 0o700)
@@ -1041,12 +1407,12 @@ class ColabServiceController:
                 import subprocess
 
                 subprocess.run(
-                    [ssh_keygen, "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "colab-llm-panel"],
+                    [ssh_keygen, "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", f"colab-llm-panel-{acc.id}"],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                self.emit_log(f"Generated SSH keypair: {key_path}")
+                self.emit_log(f"Generated SSH keypair for account '{acc.name}': {key_path}")
         return key_path
 
     def mark_api_activity(self, instance_id: str | None = None) -> None:
@@ -1059,18 +1425,19 @@ class ColabServiceController:
         self._sync_aggregate_state()
 
     async def startup(self) -> None:
-        self.emit_log(f"Control Plane initialized ({len(self.instances)} model instance(s)). Checking Colab CLI status...")
+        self.emit_log(
+            f"Control Plane initialized ({len(self.accounts)} account(s), {len(self.instances)} model instance(s)). Checking Colab CLI status..."
+        )
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         try:
             await self.refresh_status()
-            if self.state.authenticated and self.state.sessions:
-                attach_tasks = [
-                    self._try_attach_existing(inst)
-                    for inst in self.instances.values()
-                    if inst.config.session in self.state.sessions
-                ]
-                if attach_tasks:
-                    await asyncio.gather(*attach_tasks, return_exceptions=True)
+            attach_tasks = []
+            for inst in self.instances.values():
+                acc = self.accounts.get(inst.config.account_id)
+                if acc and acc.runtime.authenticated and inst.config.session in acc.runtime.sessions:
+                    attach_tasks.append(self._try_attach_existing(inst))
+            if attach_tasks:
+                await asyncio.gather(*attach_tasks, return_exceptions=True)
         except Exception as exc:
             self.emit_log(f"Initial status check note: {exc}", level="warn")
 
@@ -1107,8 +1474,9 @@ class ColabServiceController:
             self._watchdog_task.cancel()
         for inst in list(self.instances.values()):
             await self._stop_tunnel(inst)
-        if self._oauth_proc and self._oauth_proc.returncode is None:
-            self._oauth_proc.kill()
+        for acc in list(self.accounts.values()):
+            if acc._oauth_proc and acc._oauth_proc.returncode is None:
+                acc._oauth_proc.kill()
         try:
             self._save_state()
         except Exception:
@@ -1137,7 +1505,37 @@ class ColabServiceController:
                                 level="warn",
                                 instance_id=inst.id,
                             )
-                            await self.stop_service(instance_id=inst.id)
+                            await self.stop_service(instance_id=inst.id, manual=False)
+
+                    # Scheduled active hours (e.g. daytime auto-start, nighttime auto-release GPU)
+                    bound_acc = self.accounts.get(inst.config.account_id)
+                    if inst.config.schedule_enabled and bound_acc and bound_acc.runtime.authenticated:
+                        sched = evaluate_schedule_window(inst.config)
+                        in_win = sched["in_window"]
+                        win_key = sched["window_key"]
+                        if not in_win:
+                            if inst.runtime.phase in ("running", "paused", "deploying", "starting"):
+                                self.emit_log(
+                                    f"Schedule window ended for '{inst.name}' ({sched['local_time']} outside {sched['start']}-{sched['end']} {sched['timezone']}). Auto-releasing Colab GPU...",
+                                    level="warn",
+                                    instance_id=inst.id,
+                                )
+                                await self.stop_service(instance_id=inst.id, manual=False)
+                            inst._manual_stopped_window_key = ""
+                            inst._schedule_retry_after_ts = 0.0
+                        elif sched["auto_start"]:
+                            if (
+                                inst.runtime.phase in ("idle", "stopped", "error")
+                                and inst._manual_stopped_window_key != win_key
+                                and time.time() >= inst._schedule_retry_after_ts
+                                and not (inst._deploy_task and not inst._deploy_task.done())
+                            ):
+                                inst._schedule_retry_after_ts = time.time() + 600.0
+                                self.emit_log(
+                                    f"Schedule window active for '{inst.name}' ({sched['local_time']} in {sched['start']}-{sched['end']} {sched['timezone']}). Auto-deploying Colab GPU...",
+                                    instance_id=inst.id,
+                                )
+                                await self.trigger_deploy(instance_id=inst.id)
                 self._sync_aggregate_state()
             except asyncio.CancelledError:
                 break
@@ -1145,16 +1543,43 @@ class ColabServiceController:
                 self.emit_log(f"Watchdog warning: {exc}", level="warn")
 
     # ------------------------------------------------------------------
-    # Colab Authentication & Account Telemetry
+    # Colab Authentication & Account Telemetry (Multi-Account Isolated)
     # ------------------------------------------------------------------
+    async def refresh_account(self, account_id: str | None = None) -> dict[str, Any]:
+        acc = self.get_account(account_id)
+        await self._refresh_single_account(acc)
+        self._sync_aggregate_state()
+        self.state.updated_at = self._now_iso()
+        return self.snapshot()
+
     async def refresh_status(self) -> dict[str, Any]:
         colab = self._colab_bin()
         if not shutil.which(colab) and not Path(colab).exists():
+            for acc in self.accounts.values():
+                acc.runtime.authenticated = False
+                acc.runtime.last_error = "colab CLI not found in container/environment (running in preview/local-mock mode on Windows host)."
+                acc.runtime.updated_at = self._now_iso()
             self.state.authenticated = False
             self.state.last_error = "colab CLI not found in container/environment (running in preview/local-mock mode on Windows host)."
             self.state.updated_at = self._now_iso()
             self._sync_aggregate_state()
             return self.snapshot()
+
+        await asyncio.gather(
+            *(self._refresh_single_account(acc) for acc in list(self.accounts.values())),
+            return_exceptions=True,
+        )
+        self._sync_aggregate_state()
+        self.state.updated_at = self._now_iso()
+        return self.snapshot()
+
+    async def _refresh_single_account(self, acc: ColabAccount) -> None:
+        colab = self._colab_bin()
+        if not shutil.which(colab) and not Path(colab).exists():
+            acc.runtime.authenticated = False
+            acc.runtime.last_error = "colab CLI not found"
+            acc.runtime.updated_at = self._now_iso()
+            return
 
         proc = await asyncio.create_subprocess_exec(
             colab,
@@ -1162,7 +1587,7 @@ class ColabServiceController:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._base_env(),
+            env=self._account_env(acc),
         )
         chunks: list[str] = []
         needs_auth = False
@@ -1190,61 +1615,60 @@ class ColabServiceController:
 
         output = "".join(chunks)
         if needs_auth:
-            self.state.authenticated = False
-            self.state.cu_balance = None
-            self.state.cu_rate = None
-            self.state.active_assignments = 0
-            self.state.sessions = []
-            self.state.sessions_detail = []
-            self.state.active_gpu = ""
-            self.state.gpu_availability = {
+            acc.runtime.authenticated = False
+            acc.runtime.cu_balance = None
+            acc.runtime.cu_rate = None
+            acc.runtime.active_assignments = 0
+            acc.runtime.sessions = []
+            acc.runtime.sessions_detail = []
+            acc.runtime.gpu_availability = {
                 k: {"available": False, "reason": "请先登录 Google Colab"}
                 for k in GPU_PRESETS
             }
-            self.state.gpu_checked_at = self._now_iso()
-            self.state.updated_at = self._now_iso()
+            acc.runtime.gpu_checked_at = self._now_iso()
+            acc.runtime.updated_at = self._now_iso()
             for inst in self.instances.values():
-                inst.runtime.active_gpu = ""
-            self._sync_aggregate_state()
-            return self.snapshot()
+                if inst.config.account_id == acc.id:
+                    inst.runtime.active_gpu = ""
+            return
 
         m_bal = re.search(r"Current balance:\s*([0-9.]+)", output)
         m_rate = re.search(r"Usage rate:\s*([0-9.]+)/hr", output)
         m_act = re.search(r"Active assignments:\s*(\d+)", output)
 
         if m_bal:
-            self.state.authenticated = True
-            self.state.cu_balance = float(m_bal.group(1))
-            self.state.cu_rate = float(m_rate.group(1)) if m_rate else 0.0
-            self.state.active_assignments = int(m_act.group(1)) if m_act else 0
-            self.state.last_error = ""
-            details = await self._list_sessions_detail()
-            self.state.sessions_detail = details
-            self.state.sessions = [d["name"] for d in details if d["name"] != "?"]
+            acc.runtime.authenticated = True
+            acc.runtime.cu_balance = float(m_bal.group(1))
+            acc.runtime.cu_rate = float(m_rate.group(1)) if m_rate else 0.0
+            acc.runtime.active_assignments = int(m_act.group(1)) if m_act else 0
+            acc.runtime.last_error = ""
+            details = await self._list_sessions_detail(acc)
+            acc.runtime.sessions_detail = details
+            acc.runtime.sessions = [d["name"] for d in details if d["name"] != "?"]
 
             by_session = {d["name"]: d for d in details}
             for inst in self.instances.values():
-                sess_info = by_session.get(inst.config.session)
-                inst.runtime.active_gpu = sess_info["hardware"] if sess_info else ""
-                if inst.runtime.tunnel_connected:
-                    inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
+                if inst.config.account_id == acc.id:
+                    sess_info = by_session.get(inst.config.session)
+                    inst.runtime.active_gpu = sess_info["hardware"] if sess_info else ""
+                    if inst.runtime.tunnel_connected:
+                        inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
 
-            await self.check_gpu_availability(quiet=True)
+            await self.check_gpu_availability(account_id=acc.id, quiet=True)
         else:
-            self.state.last_error = output.strip()[-400:] if output.strip() else "Failed to query colab usage"
+            acc.runtime.last_error = output.strip()[-400:] if output.strip() else "Failed to query colab usage"
 
-        self._sync_aggregate_state()
-        self.state.updated_at = self._now_iso()
-        return self.snapshot()
+        acc.runtime.updated_at = self._now_iso()
 
-    async def _list_sessions_detail(self) -> list[dict[str, str]]:
+    async def _list_sessions_detail(self, account: ColabAccount | None = None) -> list[dict[str, str]]:
+        acc = account or self.get_account()
         colab = self._colab_bin()
         proc = await asyncio.create_subprocess_exec(
             colab,
             "sessions",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._base_env(),
+            env=self._account_env(acc),
         )
         out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
         text = out_bytes.decode("utf-8", errors="replace")
@@ -1268,6 +1692,8 @@ class ColabServiceController:
                 shape_m = re.search(r"Shape:\s*([^|]+)", rest)
                 var_m = re.search(r"Variant:\s*([^|]+)", rest)
                 items.append({
+                    "account_id": acc.id,
+                    "account_name": acc.name,
                     "name": sess_name,
                     "endpoint": endpoint,
                     "hardware": hw_m.group(1).strip() if hw_m else "",
@@ -1277,29 +1703,71 @@ class ColabServiceController:
                 continue
             parts = [p.strip() for p in re.split(r"[│|\t]+|\s{2,}", clean) if p.strip()]
             if parts and re.match(r"^[A-Za-z0-9_.-]+$", parts[0]) and parts[0].lower() not in ("session", "name", "active"):
-                items.append({"name": parts[0], "endpoint": "", "hardware": "", "shape": "", "variant": ""})
+                items.append({
+                    "account_id": acc.id,
+                    "account_name": acc.name,
+                    "name": parts[0],
+                    "endpoint": "",
+                    "hardware": "",
+                    "shape": "",
+                    "variant": "",
+                })
         return items
 
-    async def _list_sessions(self) -> list[str]:
-        details = await self._list_sessions_detail()
+    async def _list_sessions(self, account: ColabAccount | None = None) -> list[str]:
+        details = await self._list_sessions_detail(account)
         return [d["name"] for d in details if d["name"] != "?"]
 
-    async def check_gpu_availability(self, *, quiet: bool = False) -> dict[str, Any]:
-        """Query Google Colab ccu-info via official colab_cli client to detect eligible GPUs (zero cost)."""
-        def _query() -> dict[str, Any]:
-            from urllib.parse import urljoin
-            from colab_cli.common import state as colab_state
-            from colab_cli.client import TUN_ENDPOINT
-
-            url = urljoin(colab_state.client.colab_domain, f"{TUN_ENDPOINT}/ccu-info")
-            raw = colab_state.client._issue_request(url, schema=dict) or {}
-            return raw
+    async def check_gpu_availability(
+        self, account_id: str | None = None, *, quiet: bool = False
+    ) -> dict[str, Any]:
+        """Query Google Colab ccu-info in an isolated per-account subprocess (zero cost, multi-account safe)."""
+        acc = self.get_account(account_id)
+        probe_script = (
+            "import json\n"
+            "from urllib.parse import urljoin\n"
+            "from colab_cli.common import state as colab_state\n"
+            "from colab_cli.client import TUN_ENDPOINT\n"
+            "url = urljoin(colab_state.client.colab_domain, f'{TUN_ENDPOINT}/ccu-info')\n"
+            "raw = colab_state.client._issue_request(url, schema=dict) or {}\n"
+            "email = ''\n"
+            "try:\n"
+            "    import requests\n"
+            "    creds = getattr(colab_state.client, 'credentials', None) or getattr(colab_state.client, '_credentials', None)\n"
+            "    tok = getattr(creds, 'token', None) if creds else None\n"
+            "    if tok:\n"
+            "        r = requests.get('https://www.googleapis.com/oauth2/v2/userinfo', headers={'Authorization': f'Bearer {tok}'}, timeout=5)\n"
+            "        if r.ok:\n"
+            "            email = str(r.json().get('email') or '').strip()\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print(json.dumps({'ccu_info': raw, 'email': email}, ensure_ascii=False))\n"
+        )
 
         availability: dict[str, dict[str, Any]] = {}
         try:
-            raw = await asyncio.to_thread(_query)
-            eligible_raw = raw.get("eligibleGpus")
-            balance = float(raw.get("currentBalance", self.state.cu_balance or 0.0))
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                probe_script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._account_env(acc),
+            )
+            out_bytes, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=20)
+            if proc.returncode != 0:
+                err_msg = err_bytes.decode("utf-8", errors="replace").strip().splitlines()
+                raise RuntimeError(err_msg[-1] if err_msg else f"exit {proc.returncode}")
+            lines = [ln.strip() for ln in out_bytes.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+            parsed = json.loads(lines[-1]) if lines else {}
+            raw = parsed.get("ccu_info") if isinstance(parsed, dict) else {}
+            detected_email = str(parsed.get("email") or "").strip() if isinstance(parsed, dict) else ""
+            if detected_email and acc.email != detected_email:
+                acc.email = detected_email
+                self._save_state()
+
+            eligible_raw = raw.get("eligibleGpus") if isinstance(raw, dict) else None
+            balance = float(raw.get("currentBalance", acc.runtime.cu_balance or 0.0)) if isinstance(raw, dict) else (acc.runtime.cu_balance or 0.0)
             if isinstance(eligible_raw, list):
                 eligible_set = {str(g).upper() for g in eligible_raw}
                 all_gpu_keys = list(GPU_PRESETS.keys()) + [
@@ -1321,56 +1789,62 @@ class ColabServiceController:
                             "available": True,
                             "reason": "账号已解锁可用",
                         }
-                self.state.gpu_availability = availability
-                self.state.gpu_checked_at = self._now_iso()
+                acc.runtime.gpu_availability = availability
+                acc.runtime.gpu_checked_at = self._now_iso()
+                self._sync_aggregate_state()
                 if not quiet:
                     ok_list = [k for k, v in availability.items() if v["available"]]
-                    self.emit_log(f"GPU availability detected (zero-cost): eligible={ok_list}")
+                    self.emit_log(
+                        f"GPU availability detected for account '{acc.name}' (zero-cost): eligible={ok_list}"
+                    )
                 return self.snapshot()
         except Exception as exc:
             if not quiet:
-                self.emit_log(f"GPU eligibility check warning: {exc}", level="warn")
+                self.emit_log(f"GPU eligibility check warning ({acc.name}): {exc}", level="warn")
 
         for gpu_key in GPU_PRESETS:
             availability[gpu_key] = {
-                "available": self.state.authenticated,
-                "reason": "未能拉取配额接口" if self.state.authenticated else "请先登录 Google Colab",
+                "available": acc.runtime.authenticated,
+                "reason": "未能拉取配额接口" if acc.runtime.authenticated else "请先登录 Google Colab",
             }
-        self.state.gpu_availability = availability
-        self.state.gpu_checked_at = self._now_iso()
+        acc.runtime.gpu_availability = availability
+        acc.runtime.gpu_checked_at = self._now_iso()
+        self._sync_aggregate_state()
         return self.snapshot()
 
-    async def start_oauth_login(self) -> dict[str, Any]:
+    async def start_oauth_login(self, account_id: str | None = None) -> dict[str, Any]:
+        acc = self.get_account(account_id)
         colab = self._colab_bin()
         if not shutil.which(colab) and not Path(colab).exists():
             raise RuntimeError("未检测到 google-colab-cli，请在 Docker 容器或已安装 colab CLI 的 Linux/WSL 环境中运行。")
 
-        if self._oauth_proc and self._oauth_proc.returncode is None:
-            self._oauth_proc.kill()
-            await self._oauth_proc.wait()
+        if acc._oauth_proc and acc._oauth_proc.returncode is None:
+            acc._oauth_proc.kill()
+            await acc._oauth_proc.wait()
 
+        acc_env = self._account_env(acc)
         logout_p = await asyncio.create_subprocess_exec(
-            colab, "logout", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=self._base_env()
+            colab, "logout", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=acc_env
         )
         await logout_p.wait()
 
-        self.emit_log("Initiating Colab OAuth2 authorization flow...")
-        self._oauth_proc = await asyncio.create_subprocess_exec(
+        self.emit_log(f"Initiating Colab OAuth2 authorization flow for account '{acc.name}'...")
+        acc._oauth_proc = await asyncio.create_subprocess_exec(
             colab,
             "usage",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._base_env(),
+            env=acc_env,
         )
 
         buf = ""
         url = ""
         deadline = time.time() + 20
-        assert self._oauth_proc.stdout is not None
+        assert acc._oauth_proc.stdout is not None
         while time.time() < deadline:
             try:
-                chunk = await asyncio.wait_for(self._oauth_proc.stdout.read(512), timeout=2.0)
+                chunk = await asyncio.wait_for(acc._oauth_proc.stdout.read(512), timeout=2.0)
             except asyncio.TimeoutError:
                 if url:
                     break
@@ -1385,70 +1859,82 @@ class ColabServiceController:
                 break
 
         if not url:
-            if self._oauth_proc.returncode is None:
-                self._oauth_proc.kill()
+            if acc._oauth_proc.returncode is None:
+                acc._oauth_proc.kill()
             raise RuntimeError(f"未能获取 Google OAuth2 授权链接，输出：{buf[-500:]}")
 
-        self.state.oauth_pending = True
-        self.state.oauth_url = url
-        self.state.authenticated = False
-        self.state.updated_at = self._now_iso()
-        self.emit_log("OAuth2 authorization URL generated. Waiting for user code submission.")
-        return {"oauth_url": url}
+        acc.runtime.oauth_pending = True
+        acc.runtime.oauth_url = url
+        acc.runtime.authenticated = False
+        acc.runtime.updated_at = self._now_iso()
+        self._sync_aggregate_state()
+        self.emit_log(f"OAuth2 authorization URL generated for account '{acc.name}'. Waiting for user code submission.")
+        return {"account_id": acc.id, "oauth_url": url}
 
-    async def submit_oauth_code(self, code: str) -> dict[str, Any]:
+    async def submit_oauth_code(self, code: str, account_id: str | None = None) -> dict[str, Any]:
+        acc = self.get_account(account_id)
         code = code.strip()
         if not code:
             raise ValueError("Authorization code 不能为空")
-        if not self._oauth_proc or self._oauth_proc.returncode is not None:
+        if not acc._oauth_proc or acc._oauth_proc.returncode is not None:
             raise RuntimeError("当前没有等待中的 OAuth2 授权流程，请先点击「获取登录链接」。")
 
-        assert self._oauth_proc.stdin is not None
-        assert self._oauth_proc.stdout is not None
-        self.emit_log("Submitting OAuth2 authorization code to colab-cli...")
-        self._oauth_proc.stdin.write((code + "\n").encode("utf-8"))
-        await self._oauth_proc.stdin.drain()
-        self._oauth_proc.stdin.close()
+        assert acc._oauth_proc.stdin is not None
+        assert acc._oauth_proc.stdout is not None
+        self.emit_log(f"Submitting OAuth2 authorization code for account '{acc.name}'...")
+        acc._oauth_proc.stdin.write((code + "\n").encode("utf-8"))
+        await acc._oauth_proc.stdin.drain()
+        acc._oauth_proc.stdin.close()
 
-        out_bytes = await asyncio.wait_for(self._oauth_proc.stdout.read(), timeout=30)
-        rc = await self._oauth_proc.wait()
+        out_bytes = await asyncio.wait_for(acc._oauth_proc.stdout.read(), timeout=30)
+        rc = await acc._oauth_proc.wait()
         out_text = out_bytes.decode("utf-8", errors="replace").strip()
 
-        self.state.oauth_pending = False
-        self.state.oauth_url = ""
+        acc.runtime.oauth_pending = False
+        acc.runtime.oauth_url = ""
         if rc != 0:
-            self.state.last_error = out_text[-400:] or f"OAuth2 failed with exit code {rc}"
-            self.emit_log(f"OAuth2 login failed: {self.state.last_error}", level="error")
-            raise RuntimeError(self.state.last_error)
+            err_msg = out_text[-400:] or f"OAuth2 failed with exit code {rc}"
+            acc.runtime.last_error = err_msg
+            self.state.last_error = err_msg
+            self._sync_aggregate_state()
+            self.emit_log(f"OAuth2 login failed for account '{acc.name}': {err_msg}", level="error")
+            raise RuntimeError(err_msg)
 
-        self.emit_log("Colab OAuth2 login succeeded!")
-        self._ensure_ssh_key()
-        return await self.refresh_status()
+        self.emit_log(f"Colab OAuth2 login succeeded for account '{acc.name}'!")
+        self._ensure_ssh_key(acc)
+        return await self.refresh_account(acc.id)
 
-    async def logout(self) -> dict[str, Any]:
+    async def logout(self, account_id: str | None = None) -> dict[str, Any]:
+        acc = self.get_account(account_id)
         for inst in list(self.instances.values()):
-            await self._stop_tunnel(inst)
-            inst.runtime.service_accepting_traffic = False
-            inst.runtime.remote_healthy = False
-            inst.runtime.active_gpu = ""
-            if inst.runtime.phase in ("running", "paused"):
-                inst.runtime.phase = "idle"
+            if inst.config.account_id == acc.id:
+                await self._stop_tunnel(inst)
+                inst.runtime.service_accepting_traffic = False
+                inst.runtime.remote_healthy = False
+                inst.runtime.active_gpu = ""
+                if inst.runtime.phase in ("running", "paused"):
+                    inst.runtime.phase = "idle"
         colab = self._colab_bin()
         if shutil.which(colab) or Path(colab).exists():
             proc = await asyncio.create_subprocess_exec(
-                colab, "logout", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=self._base_env()
+                colab, "logout", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=self._account_env(acc)
             )
             await proc.communicate()
-        self.state.authenticated = False
-        self.state.oauth_pending = False
-        self.state.oauth_url = ""
-        self.state.cu_balance = None
-        self.state.cu_rate = None
-        self.state.active_assignments = 0
-        self.state.sessions = []
-        self.state.sessions_detail = []
+        acc.runtime.authenticated = False
+        acc.runtime.oauth_pending = False
+        acc.runtime.oauth_url = ""
+        acc.runtime.cu_balance = None
+        acc.runtime.cu_rate = None
+        acc.runtime.active_assignments = 0
+        acc.runtime.sessions = []
+        acc.runtime.sessions_detail = []
+        acc.runtime.gpu_availability = {
+            k: {"available": False, "reason": "请先登录 Google Colab"}
+            for k in GPU_PRESETS
+        }
+        acc.runtime.updated_at = self._now_iso()
         self._sync_aggregate_state()
-        self.emit_log("Logged out from Google Colab CLI.")
+        self.emit_log(f"Logged out Google Colab account '{acc.name}'.")
         return self.snapshot()
 
     # ------------------------------------------------------------------
@@ -1459,8 +1945,8 @@ class ColabServiceController:
         self.update_instance(inst.id, patch)
         return inst.config
 
-    def _colab_log_path(self) -> Path:
-        return Path.home() / ".config" / "colab-cli" / "colab.log"
+    def _colab_log_path(self, account: ColabAccount | None = None) -> Path:
+        return self._account_home(account) / ".config" / "colab-cli" / "colab.log"
 
     async def _tail_colab_log(
         self,
@@ -1524,7 +2010,9 @@ class ColabServiceController:
         tail_colab_log: bool | None = None,
         instance_id: str = "",
         inst: ModelInstance | None = None,
+        account: ColabAccount | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        acc = account or (self.get_account(inst.config.account_id) if inst is not None else self.get_account())
         self.emit_log("$ " + " ".join(cmd), instance_id=instance_id)
         if tail_colab_log is None:
             tail_colab_log = bool(cmd) and Path(cmd[0]).name == "colab"
@@ -1532,7 +2020,7 @@ class ColabServiceController:
         stop_tail = asyncio.Event()
         tail_task: asyncio.Task[None] | None = None
         if tail_colab_log:
-            log_path = self._colab_log_path()
+            log_path = self._colab_log_path(acc)
             try:
                 start_offset = log_path.stat().st_size if log_path.exists() else 0
             except OSError:
@@ -1545,7 +2033,7 @@ class ColabServiceController:
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._base_env(),
+            env=self._account_env(acc),
         )
         if inst is not None:
             inst._active_proc = proc
@@ -1627,6 +2115,7 @@ class ColabServiceController:
         instance_id: str | None = None,
     ) -> dict[str, Any]:
         inst = self.get_instance(instance_id)
+        inst._manual_stopped_window_key = ""
         if config_patch:
             self.update_instance(inst.id, config_patch)
         if inst._deploy_task and not inst._deploy_task.done():
@@ -1638,6 +2127,7 @@ class ColabServiceController:
 
     async def trigger_start(self, instance_id: str | None = None) -> dict[str, Any]:
         inst = self.get_instance(instance_id)
+        inst._manual_stopped_window_key = ""
         if inst._deploy_task and not inst._deploy_task.done():
             raise RuntimeError(f"模型实例「{inst.name}」已有部署/启动任务正在执行，请等待完成。")
         inst._deploy_task = asyncio.create_task(
@@ -1649,13 +2139,14 @@ class ColabServiceController:
         async with inst._op_lock:
             colab = self._colab_bin()
             cfg = inst.config
+            acc = self.get_account(cfg.account_id)
             inst.runtime.phase = "deploying" if action == "deploy" else "starting"
             inst.runtime.last_error = ""
             inst.runtime.updated_at = self._now_iso()
             self._sync_aggregate_state()
             try:
-                self._ensure_ssh_key()
-                sessions = await self._list_sessions()
+                self._ensure_ssh_key(acc)
+                sessions = await self._list_sessions(acc)
                 if recreate_vm and cfg.session in sessions:
                     self.emit_log(
                         f"Recreating VM for '{inst.name}': stopping existing session '{cfg.session}'...",
@@ -1663,25 +2154,26 @@ class ColabServiceController:
                     )
                     await self._stop_tunnel(inst)
                     await self._run_streaming(
-                        [colab, "stop", "-s", cfg.session], instance_id=inst.id, inst=inst
+                        [colab, "stop", "-s", cfg.session], instance_id=inst.id, inst=inst, account=acc
                     )
-                    sessions = await self._list_sessions()
+                    sessions = await self._list_sessions(acc)
 
                 if cfg.session not in sessions:
                     self.emit_log(
-                        f"Provisioning Colab GPU runtime for '{inst.name}': session={cfg.session}, gpu={cfg.gpu}...",
+                        f"Provisioning Colab GPU runtime for '{inst.name}' (account={acc.name}): session={cfg.session}, gpu={cfg.gpu}...",
                         instance_id=inst.id,
                     )
                     rc, _ = await self._run_streaming(
                         [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
                         instance_id=inst.id,
                         inst=inst,
+                        account=acc,
                     )
                     if rc != 0:
                         raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc})")
                 else:
                     self.emit_log(
-                        f"Reusing active Colab session '{cfg.session}' for '{inst.name}'",
+                        f"Reusing active Colab session '{cfg.session}' for '{inst.name}' (account={acc.name})",
                         instance_id=inst.id,
                     )
 
@@ -1697,14 +2189,14 @@ class ColabServiceController:
                             f"Service '{inst.name}' resumed immediately (remote llama-server already healthy).",
                             instance_id=inst.id,
                         )
-                        await self.refresh_status()
+                        await self.refresh_account(acc.id)
                         return
 
                 # Never run `colab ssh --force` concurrently with `colab exec` on the same Jupyter kernel
                 await self._stop_tunnel(inst)
 
                 if action == "deploy":
-                    await self._maybe_upload_cached_llama(inst)
+                    await self._maybe_upload_cached_llama(inst, acc)
 
                 cmd = [
                     colab, "exec", "-s", cfg.session, "--timeout", "0",
@@ -1712,13 +2204,13 @@ class ColabServiceController:
                     "-f", str(REMOTE_SCRIPT),
                 ]
                 rc, summary = await self._run_streaming(
-                    cmd, capture_summary=True, instance_id=inst.id, inst=inst
+                    cmd, capture_summary=True, instance_id=inst.id, inst=inst, account=acc
                 )
                 if rc != 0:
                     raise RuntimeError(f"Remote {action} script failed with exit code {rc}")
 
                 if action == "deploy":
-                    await self._maybe_cache_compiled_llama(inst)
+                    await self._maybe_cache_compiled_llama(inst, acc)
 
                 if summary:
                     inst.runtime.deploy_summary = summary
@@ -1740,7 +2232,7 @@ class ColabServiceController:
                     f"Model '{inst.name}' (model={inst.model_alias}) is LIVE on OpenAI API Gateway!",
                     instance_id=inst.id,
                 )
-                await self.refresh_status()
+                await self.refresh_account(acc.id)
             except asyncio.CancelledError:
                 inst.runtime.phase = "stopped"
                 inst.runtime.updated_at = self._now_iso()
@@ -1766,7 +2258,7 @@ class ColabServiceController:
         safe_gpu = re.sub(r"[^A-Za-z0-9_-]+", "", (gpu or "L4").upper()) or "L4"
         return BIN_CACHE_DIR / f"llama-server-{safe_gpu}.gz"
 
-    async def _maybe_upload_cached_llama(self, inst: ModelInstance) -> None:
+    async def _maybe_upload_cached_llama(self, inst: ModelInstance, acc: ColabAccount | None = None) -> None:
         gpu = (inst.runtime.active_gpu or inst.config.gpu or "L4").upper()
         cache_file = self._bin_cache_path(gpu)
         if not cache_file.exists() or cache_file.stat().st_size < 1_000_000:
@@ -1782,6 +2274,7 @@ class ColabServiceController:
                 [colab, "upload", "-s", inst.config.session, str(cache_file), "/content/llama-server-cached.gz"],
                 instance_id=inst.id,
                 inst=inst,
+                account=acc,
             )
             if rc != 0:
                 self.emit_log(
@@ -1792,12 +2285,13 @@ class ColabServiceController:
         except Exception as exc:
             self.emit_log(f"Prebuilt binary upload skipped: {exc}", level="warn", instance_id=inst.id)
 
-    async def _maybe_cache_compiled_llama(self, inst: ModelInstance) -> None:
+    async def _maybe_cache_compiled_llama(self, inst: ModelInstance, acc: ColabAccount | None = None) -> None:
         gpu = (inst.runtime.active_gpu or inst.config.gpu or "L4").upper()
         cache_file = self._bin_cache_path(gpu)
         if cache_file.exists() and cache_file.stat().st_size > 1_000_000:
             return
         colab = self._colab_bin()
+        target_acc = acc or self.get_account(inst.config.account_id)
         BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         tmp_raw = BIN_CACHE_DIR / f".tmp-llama-server-{gpu}-{secrets.token_hex(4)}"
         tmp_gz = BIN_CACHE_DIR / f".tmp-llama-server-{gpu}-{secrets.token_hex(4)}.gz"
@@ -1811,7 +2305,7 @@ class ColabServiceController:
                 "/content/llama.cpp/build/bin/llama-server", str(tmp_raw),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=self._base_env(),
+                env=self._account_env(target_acc),
             )
             await asyncio.wait_for(proc.communicate(), timeout=180)
             if proc.returncode == 0 and tmp_raw.exists() and tmp_raw.stat().st_size > 1_000_000:
@@ -1869,8 +2363,13 @@ class ColabServiceController:
             self._sync_aggregate_state()
             return self.snapshot()
 
-    async def stop_service(self, instance_id: str | None = None) -> dict[str, Any]:
+    async def stop_service(self, instance_id: str | None = None, *, manual: bool = True) -> dict[str, Any]:
         inst = self.get_instance(instance_id)
+        acc = self.get_account(inst.config.account_id)
+        if manual and inst.config.schedule_enabled:
+            sched = evaluate_schedule_window(inst.config)
+            if sched["in_window"]:
+                inst._manual_stopped_window_key = sched["window_key"]
         await self._cancel_active_deploy(inst)
         async with inst._op_lock:
             inst.runtime.phase = "stopping"
@@ -1882,11 +2381,11 @@ class ColabServiceController:
             colab = self._colab_bin()
             if shutil.which(colab) or Path(colab).exists():
                 self.emit_log(
-                    f"Terminating Colab VM session '{inst.config.session}' for '{inst.name}'...",
+                    f"Terminating Colab VM session '{inst.config.session}' for '{inst.name}' (account={acc.name})...",
                     instance_id=inst.id,
                 )
                 await self._run_streaming(
-                    [colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst
+                    [colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst, account=acc
                 )
 
             inst.runtime.phase = "stopped"
@@ -1897,14 +2396,27 @@ class ColabServiceController:
             self._sync_aggregate_state()
             self.emit_log(f"Colab VM released for '{inst.name}'.", instance_id=inst.id)
             try:
-                await self.refresh_status()
+                await self.refresh_account(acc.id)
             except Exception:
                 pass
             return self.snapshot()
 
-    async def stop_all_sessions(self) -> dict[str, Any]:
-        """Emergency kill-switch: stop ALL active Colab assignments (`colab stop --all`)."""
+    async def stop_all_sessions(self, account_id: str | None = None) -> dict[str, Any]:
+        """Emergency kill-switch: stop ALL active Colab assignments for one account or across all accounts."""
+        target_accounts = (
+            [self.get_account(account_id)]
+            if account_id
+            else list(self.accounts.values())
+        )
+        target_ids = {a.id for a in target_accounts}
+
         for inst in list(self.instances.values()):
+            if inst.config.account_id not in target_ids:
+                continue
+            if inst.config.schedule_enabled:
+                sched = evaluate_schedule_window(inst.config)
+                if sched["in_window"]:
+                    inst._manual_stopped_window_key = sched["window_key"]
             await self._cancel_active_deploy(inst)
             await self._stop_tunnel(inst)
             inst.runtime.phase = "stopping"
@@ -1914,22 +2426,35 @@ class ColabServiceController:
 
         colab = self._colab_bin()
         if shutil.which(colab) or Path(colab).exists():
-            self.emit_log("Emergency stop: terminating ALL active Colab sessions (`colab stop --all`)...", level="warn")
-            await self._run_streaming([colab, "stop", "--all"])
+            for acc in target_accounts:
+                if account_id or acc.runtime.authenticated:
+                    self.emit_log(
+                        f"Emergency stop: terminating ALL active Colab sessions for account '{acc.name}' (`colab stop --all`)...",
+                        level="warn",
+                    )
+                    await self._run_streaming([colab, "stop", "--all"], account=acc)
+                acc.runtime.sessions = []
+                acc.runtime.sessions_detail = []
 
         for inst in list(self.instances.values()):
+            if inst.config.account_id not in target_ids:
+                continue
             inst.runtime.phase = "stopped"
             inst.runtime.deploy_summary = {}
             inst.runtime.active_gpu = ""
             inst.runtime.updated_at = self._now_iso()
 
-        self.state.sessions = []
-        self.state.sessions_detail = []
         self._save_state()
         self._sync_aggregate_state()
-        self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
+        if account_id:
+            self.emit_log(f"All Colab sessions terminated for account '{target_accounts[0].name}'.")
+        else:
+            self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
         try:
-            await self.refresh_status()
+            if account_id:
+                await self.refresh_account(account_id)
+            else:
+                await self.refresh_status()
         except Exception:
             pass
         return self.snapshot()
@@ -1962,6 +2487,7 @@ class ColabServiceController:
     async def fetch_remote_telemetry(self, instance_id: str | None = None) -> dict[str, Any]:
         """Fetch live nvidia-smi, disk space, cached models, and tail of llama-server.log via colab ssh."""
         inst = self.get_instance(instance_id)
+        acc = self.get_account(inst.config.account_id)
         colab = self._colab_bin()
         session = inst.config.session
         script = (
@@ -1975,7 +2501,7 @@ class ColabServiceController:
             colab, "ssh", "-s", session, "--", "bash", "-lc", script,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=self._base_env(),
+            env=self._account_env(acc),
         )
         out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
         raw = out_bytes.decode("utf-8", errors="replace")
@@ -2069,8 +2595,11 @@ class ColabServiceController:
 
     async def _tunnel_supervisor(self, inst: ModelInstance) -> None:
         colab = self._colab_bin()
-        key_path = self._ensure_ssh_key()
+        acc = self.get_account(inst.config.account_id)
+        key_path = self._ensure_ssh_key(acc)
         while True:
+            acc = self.get_account(inst.config.account_id)
+            key_path = self._ensure_ssh_key(acc)
             session = inst.config.session
             local_port = inst.tunnel_port
             proxy_cmd = f"{colab} ssh --proxy-mode --force -s {session}"
@@ -2096,7 +2625,7 @@ class ColabServiceController:
                     *ssh_cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    env=self._base_env(),
+                    env=self._account_env(acc),
                 )
                 inst.runtime.tunnel_connected = True
                 self._sync_aggregate_state()
@@ -2150,7 +2679,10 @@ class ColabServiceController:
         self._sync_aggregate_state()
         primary = self._primary_instance()
         dynamic_gpus: dict[str, dict[str, Any]] = dict(GPU_PRESETS)
-        for gpu_key in self.state.gpu_availability:
+        gpu_keys_seen: set[str] = set(self.state.gpu_availability.keys())
+        for acc in self.accounts.values():
+            gpu_keys_seen.update(acc.runtime.gpu_availability.keys())
+        for gpu_key in gpu_keys_seen:
             if gpu_key not in dynamic_gpus:
                 dynamic_gpus[gpu_key] = {
                     "label": f"Colab {gpu_key}",
@@ -2162,11 +2694,14 @@ class ColabServiceController:
                     "recommended_ngram_gpu": False,
                     "note": "Colab 账号动态检测解锁的新显卡规格",
                 }
+        acct_data = self.list_accounts()
         return {
             "state": asdict(self.state),
             "config": asdict(primary.config) if primary else asdict(DeployConfig()),
+            "default_account_id": acct_data["default_account_id"],
+            "accounts": acct_data["accounts"],
             "default_instance_id": self.default_instance_id,
-            "instances": [inst.to_snapshot_dict() for inst in self.instances.values()],
+            "instances": [self._instance_snapshot(inst) for inst in self.instances.values()],
             "require_api_key": self.require_api_key,
             "api_keys": [asdict(k) for k in self.api_keys],
             "idle_remaining_seconds": primary.idle_remaining_seconds() if primary else None,

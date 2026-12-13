@@ -34,6 +34,8 @@ export interface CtxPreset {
 }
 
 export interface SessionDetail {
+  account_id?: string
+  account_name?: string
   name: string
   endpoint: string
   hardware: string
@@ -41,7 +43,47 @@ export interface SessionDetail {
   variant: string
 }
 
+export interface ScheduleStatus {
+  enabled: boolean
+  in_window: boolean
+  window_key: string
+  local_time: string
+  local_weekday: number
+  timezone: string
+  start: string
+  end: string
+  auto_start: boolean
+}
+
+export interface AccountRuntime {
+  authenticated: boolean
+  oauth_pending: boolean
+  oauth_url: string
+  cu_balance: number | null
+  cu_rate: number | null
+  active_assignments: number
+  sessions: string[]
+  sessions_detail: SessionDetail[]
+  gpu_availability: Record<string, GpuAvailability>
+  gpu_checked_at: string
+  last_error: string
+  updated_at: string
+}
+
+export interface ColabAccount {
+  id: string
+  name: string
+  email: string
+  note: string
+  home_dir: string
+  created_at: string
+  is_default: boolean
+  instance_count: number
+  runtime: AccountRuntime
+}
+
 export interface DeployConfig {
+  account_id: string
   session: string
   gpu: string
   hf_repo: string
@@ -55,6 +97,12 @@ export interface DeployConfig {
   api_key: string
   hf_token: string
   idle_stop_minutes: number
+  schedule_enabled: boolean
+  schedule_start: string
+  schedule_end: string
+  schedule_days: number[]
+  schedule_timezone: string
+  schedule_auto_start: boolean
 }
 
 export interface InstanceRuntime {
@@ -74,11 +122,14 @@ export interface ModelInstance {
   id: string
   name: string
   model_alias: string
+  account_id?: string
+  account_name?: string
   tunnel_port: number
   created_at: string
   config: DeployConfig
   runtime: InstanceRuntime
   idle_remaining_seconds: number | null
+  schedule_status?: ScheduleStatus
 }
 
 export interface ApiKeyRecord {
@@ -125,6 +176,8 @@ export interface RuntimeState {
 export interface PanelSnapshot {
   state: RuntimeState
   config: DeployConfig
+  default_account_id: string
+  accounts: ColabAccount[]
   default_instance_id: string
   instances: ModelInstance[]
   require_api_key: boolean
@@ -220,15 +273,61 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   authMode: () => request<{ admin_token_required: boolean }>('/api/admin/auth-mode'),
   status: (refresh = false) => request<PanelSnapshot>(`/api/admin/status?refresh=${refresh}`),
-  checkGpus: () => request<PanelSnapshot>('/api/admin/gpus/check', { method: 'POST' }),
-  oauthStart: () => request<{ oauth_url: string }>('/api/admin/colab/oauth/start', { method: 'POST' }),
-  oauthSubmit: (code: string) =>
-    request<PanelSnapshot>('/api/admin/colab/oauth/submit', {
+  checkGpus: (accountId?: string) =>
+    request<PanelSnapshot>(
+      accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/gpus/check` : '/api/admin/gpus/check',
+      { method: 'POST' }
+    ),
+  oauthStart: (accountId?: string) =>
+    request<{ account_id?: string; oauth_url: string }>(
+      accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/oauth/start` : '/api/admin/colab/oauth/start',
+      { method: 'POST' }
+    ),
+  oauthSubmit: (code: string, accountId?: string) =>
+    request<PanelSnapshot>(
+      accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/oauth/submit` : '/api/admin/colab/oauth/submit',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code, account_id: accountId }),
+      }
+    ),
+  logout: (accountId?: string) =>
+    request<PanelSnapshot>(
+      accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/logout` : '/api/admin/colab/logout',
+      { method: 'POST' }
+    ),
+  stopAllSessions: (accountId?: string) =>
+    request<PanelSnapshot>(
+      accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/stop-all` : '/api/admin/sessions/stop-all',
+      { method: 'POST' }
+    ),
+
+  // Multi-account Colab management
+  listAccounts: () => request<{ default_account_id: string; accounts: ColabAccount[] }>('/api/admin/accounts'),
+  createAccount: (payload: { name: string; email?: string; note?: string }) =>
+    request<{ account: ColabAccount; snapshot: PanelSnapshot }>('/api/admin/accounts', {
       method: 'POST',
-      body: JSON.stringify({ code }),
+      body: JSON.stringify(payload),
     }),
-  logout: () => request<PanelSnapshot>('/api/admin/colab/logout', { method: 'POST' }),
-  stopAllSessions: () => request<PanelSnapshot>('/api/admin/sessions/stop-all', { method: 'POST' }),
+  updateAccount: (
+    accountId: string,
+    payload: { name?: string; email?: string; note?: string; set_default?: boolean }
+  ) =>
+    request<{ account: ColabAccount; snapshot: PanelSnapshot }>(
+      `/api/admin/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteAccount: (accountId: string) =>
+    request<PanelSnapshot>(`/api/admin/accounts/${encodeURIComponent(accountId)}`, {
+      method: 'DELETE',
+    }),
+  refreshAccount: (accountId: string) =>
+    request<PanelSnapshot>(`/api/admin/accounts/${encodeURIComponent(accountId)}/refresh`, {
+      method: 'POST',
+    }),
   inspectHfRepo: (repo: string) =>
     request<HfInspectResult>(`/api/admin/hf/inspect?repo=${encodeURIComponent(repo)}`),
 

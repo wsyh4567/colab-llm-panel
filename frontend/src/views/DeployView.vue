@@ -4,19 +4,24 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, useDialog, useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
 import {
   AddOutline,
+  PeopleOutline,
   RefreshOutline,
   RocketOutline,
   SaveOutline,
   SearchOutline,
   SwapHorizontalOutline,
+  TimeOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
 import { api, type DeployConfig, type HfInspectResult, type ModelInstance } from '../api'
 import {
+  accounts,
   applySnapshot,
   busy,
   ctxPresets,
+  defaultAccountId,
   fetchStatus,
+  getAccountById,
   gpuPresets,
   instances,
   isInstanceBusy,
@@ -46,6 +51,7 @@ const editMeta = reactive({
 })
 
 const editCfg = reactive<DeployConfig>({
+  account_id: 'default',
   session: 'colab-llm',
   gpu: 'L4',
   hf_repo: 'unsloth/Qwen4-35B-A3B-GGUF',
@@ -59,6 +65,12 @@ const editCfg = reactive<DeployConfig>({
   api_key: '',
   hf_token: '',
   idle_stop_minutes: 0,
+  schedule_enabled: false,
+  schedule_start: '09:00',
+  schedule_end: '23:00',
+  schedule_days: [1, 2, 3, 4, 5, 6, 7],
+  schedule_timezone: 'Asia/Shanghai',
+  schedule_auto_start: true,
 })
 
 function loadInstanceIntoEditor(inst: ModelInstance | null) {
@@ -67,7 +79,16 @@ function loadInstanceIntoEditor(inst: ModelInstance | null) {
   selectedInstanceId.value = inst.id
   editMeta.name = inst.name
   editMeta.model_alias = inst.model_alias
-  Object.assign(editCfg, inst.config)
+  Object.assign(editCfg, {
+    ...inst.config,
+    account_id: inst.config.account_id || defaultAccountId.value,
+    schedule_enabled: Boolean(inst.config.schedule_enabled),
+    schedule_start: inst.config.schedule_start || '09:00',
+    schedule_end: inst.config.schedule_end || '23:00',
+    schedule_days: [...(inst.config.schedule_days || [1, 2, 3, 4, 5, 6, 7])],
+    schedule_timezone: inst.config.schedule_timezone || 'Asia/Shanghai',
+    schedule_auto_start: inst.config.schedule_auto_start ?? true,
+  })
 }
 
 function startNewInstanceDraft() {
@@ -79,6 +100,7 @@ function startNewInstanceDraft() {
   editMeta.name = baseName
   editMeta.model_alias = baseName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
   Object.assign(editCfg, {
+    account_id: defaultAccountId.value,
     session: `colab-llm-${nextNum}`,
     gpu: 'L4',
     hf_repo: repo,
@@ -92,6 +114,12 @@ function startNewInstanceDraft() {
     api_key: '',
     hf_token: '',
     idle_stop_minutes: 0,
+    schedule_enabled: false,
+    schedule_start: '09:00',
+    schedule_end: '23:00',
+    schedule_days: [1, 2, 3, 4, 5, 6, 7],
+    schedule_timezone: 'Asia/Shanghai',
+    schedule_auto_start: true,
   })
 }
 
@@ -122,17 +150,89 @@ onMounted(() => {
 
 const currentInst = computed(() => (isCreatingNew.value ? null : selectedInstance.value))
 const currentBusy = computed(() => isInstanceBusy(currentInst.value))
-const gpuAvailability = computed(() => state.value?.gpu_availability || {})
+const selectedAccount = computed(() => getAccountById(editCfg.account_id))
+const selectedAccountAuthed = computed(() => Boolean(selectedAccount.value?.runtime.authenticated))
+const gpuAvailability = computed(
+  () => selectedAccount.value?.runtime.gpu_availability || state.value?.gpu_availability || {}
+)
+
+const accountSelectOptions = computed<SelectOption[]>(() =>
+  accounts.value.map((a) => {
+    const bal =
+      a.runtime.authenticated && a.runtime.cu_balance !== null && a.runtime.cu_balance !== undefined
+        ? `${a.runtime.cu_balance.toFixed(1)} CU`
+        : locale.value === 'zh'
+          ? '未登录'
+          : 'Signed out'
+    const emailPart = a.email ? ` (${a.email})` : ''
+    return {
+      label: `${a.name}${emailPart} — ${bal}`,
+      value: a.id,
+    }
+  })
+)
+
+const weekdayOptions = computed(() =>
+  locale.value === 'zh'
+    ? [
+        { label: '周一', value: 1 },
+        { label: '周二', value: 2 },
+        { label: '周三', value: 3 },
+        { label: '周四', value: 4 },
+        { label: '周五', value: 5 },
+        { label: '周六', value: 6 },
+        { label: '周日', value: 7 },
+      ]
+    : [
+        { label: 'Mon', value: 1 },
+        { label: 'Tue', value: 2 },
+        { label: 'Wed', value: 3 },
+        { label: 'Thu', value: 4 },
+        { label: 'Fri', value: 5 },
+        { label: 'Sat', value: 6 },
+        { label: 'Sun', value: 7 },
+      ]
+)
+
+const timezoneOptions: SelectOption[] = [
+  { label: 'Asia/Shanghai (北京时间 UTC+8)', value: 'Asia/Shanghai' },
+  { label: 'Asia/Tokyo (UTC+9)', value: 'Asia/Tokyo' },
+  { label: 'Asia/Singapore (UTC+8)', value: 'Asia/Singapore' },
+  { label: 'America/Los_Angeles (PT)', value: 'America/Los_Angeles' },
+  { label: 'America/New_York (ET)', value: 'America/New_York' },
+  { label: 'Europe/London (UK)', value: 'Europe/London' },
+  { label: 'UTC', value: 'UTC' },
+]
+
+function applySchedulePreset(kind: 'daytime' | 'workday' | 'night_stop') {
+  editCfg.schedule_enabled = true
+  if (kind === 'daytime') {
+    editCfg.schedule_start = '09:00'
+    editCfg.schedule_end = '23:00'
+    editCfg.schedule_days = [1, 2, 3, 4, 5, 6, 7]
+    editCfg.schedule_auto_start = true
+  } else if (kind === 'workday') {
+    editCfg.schedule_start = '09:00'
+    editCfg.schedule_end = '21:00'
+    editCfg.schedule_days = [1, 2, 3, 4, 5]
+    editCfg.schedule_auto_start = true
+  } else {
+    editCfg.schedule_start = '08:00'
+    editCfg.schedule_end = '23:30'
+    editCfg.schedule_days = [1, 2, 3, 4, 5, 6, 7]
+    editCfg.schedule_auto_start = false
+  }
+}
 
 function isGpuAvailable(key: string): boolean {
   const info = gpuAvailability.value[key]
-  if (!info) return Boolean(state.value?.authenticated)
+  if (!info) return selectedAccountAuthed.value
   return info.available
 }
 
 function gpuReason(key: string): string {
   const info = gpuAvailability.value[key]
-  if (!info) return state.value?.authenticated ? (locale.value === 'zh' ? '待检测' : 'Pending') : (locale.value === 'zh' ? '请先登录 Colab' : 'Login required')
+  if (!info) return selectedAccountAuthed.value ? (locale.value === 'zh' ? '待检测' : 'Pending') : (locale.value === 'zh' ? '该账号未登录 Colab' : 'Account not signed in')
   return info.reason
 }
 
@@ -235,7 +335,7 @@ const inspectColumns = computed<DataTableColumns<{ path: string; size_gb: number
 async function handleCheckGpus() {
   checkingGpus.value = true
   try {
-    applySnapshot(await api.checkGpus(), false)
+    applySnapshot(await api.checkGpus(editCfg.account_id), false)
     message.success(`${availableGpuCount.value.ok}/${availableGpuCount.value.total}`)
   } catch (err: any) {
     message.error(err.message || 'Check failed')
@@ -412,8 +512,14 @@ function confirmDeleteInstance() {
     <!-- 1. GPU Matrix -->
     <n-card size="medium">
       <template #header>
-        <n-space align="center" :size="10">
+        <n-space align="center" :size="10" wrap>
           <span>{{ t('deploy.gpuSection') }}</span>
+          <n-tag v-if="selectedAccount" size="small" :type="selectedAccountAuthed ? 'info' : 'warning'" :bordered="false" round>
+            {{ selectedAccount.name }}
+            <template v-if="selectedAccount.runtime.cu_balance !== null && selectedAccount.runtime.cu_balance !== undefined">
+              · {{ selectedAccount.runtime.cu_balance.toFixed(1) }} CU
+            </template>
+          </n-tag>
           <n-tag size="small" :type="availableGpuCount.ok > 0 ? 'success' : 'default'" :bordered="false" round>
             {{ t('deploy.availableCount', availableGpuCount) }}
           </n-tag>
@@ -433,7 +539,7 @@ function confirmDeleteInstance() {
           <n-button
             size="small"
             type="primary"
-            :disabled="busy || currentBusy || !state.authenticated"
+            :disabled="busy || currentBusy || !selectedAccountAuthed"
             @click="handleDeploy(false)"
           >
             <template #icon><n-icon><RocketOutline /></n-icon></template>
@@ -443,7 +549,7 @@ function confirmDeleteInstance() {
             v-if="!isCreatingNew"
             size="small"
             :type="gpuMismatch ? 'warning' : 'info'"
-            :disabled="busy || currentBusy || !state.authenticated || !isGpuAvailable(editCfg.gpu)"
+            :disabled="busy || currentBusy || !selectedAccountAuthed || !isGpuAvailable(editCfg.gpu)"
             @click="handleDeploy(true)"
           >
             <template #icon><n-icon><SwapHorizontalOutline /></n-icon></template>
@@ -491,7 +597,16 @@ function confirmDeleteInstance() {
     <!-- 2. Model & Runtime Parameters -->
     <n-card :title="t('deploy.modelSection')" size="medium">
       <n-form label-placement="top">
-        <n-grid cols="1 m:3" responsive="screen" :x-gap="16">
+        <n-grid cols="1 m:4" responsive="screen" :x-gap="16">
+          <n-form-item-gi :label="t('deploy.accountField')">
+            <n-input-group>
+              <n-select v-model:value="editCfg.account_id" :options="accountSelectOptions" />
+              <n-button secondary @click="router.push({ name: 'accounts' })" :title="t('nav.accounts')">
+                <template #icon><n-icon><PeopleOutline /></n-icon></template>
+              </n-button>
+            </n-input-group>
+          </n-form-item-gi>
+
           <n-form-item-gi :label="t('deploy.instanceName')">
             <n-input v-model:value="editMeta.name" placeholder="Qwen4-35B-A3B" />
           </n-form-item-gi>
@@ -568,6 +683,94 @@ function confirmDeleteInstance() {
           </n-space>
         </n-space>
       </n-form>
+    </n-card>
+
+    <!-- 3. Scheduled Active Window (Daytime Run / Nighttime Auto-Release) -->
+    <n-card size="medium">
+      <template #header>
+        <n-space align="center" :size="10" wrap>
+          <n-icon :size="18"><TimeOutline /></n-icon>
+          <span>{{ t('deploy.scheduleSection') }}</span>
+          <n-tag
+            v-if="editCfg.schedule_enabled && currentInst?.schedule_status"
+            size="small"
+            round
+            :type="currentInst.schedule_status.in_window ? 'success' : 'default'"
+          >
+            {{ currentInst.schedule_status.in_window ? t('overview.scheduleInWindow') : t('overview.scheduleSleeping') }}
+            · {{ currentInst.schedule_status.local_time }}
+          </n-tag>
+        </n-space>
+      </template>
+
+      <template #header-extra>
+        <n-space align="center" :size="8">
+          <span style="font-size: 13px">{{ t('deploy.scheduleEnable') }}</span>
+          <n-switch v-model:value="editCfg.schedule_enabled" />
+        </n-space>
+      </template>
+
+      <n-space vertical :size="14">
+        <n-space :size="8" wrap>
+          <n-button size="tiny" secondary @click="applySchedulePreset('daytime')">
+            {{ t('deploy.presetDaytime') }}
+          </n-button>
+          <n-button size="tiny" secondary @click="applySchedulePreset('workday')">
+            {{ t('deploy.presetWorkday') }}
+          </n-button>
+          <n-button size="tiny" secondary @click="applySchedulePreset('night_stop')">
+            {{ t('deploy.presetNightStopOnly') }}
+          </n-button>
+        </n-space>
+
+        <n-form label-placement="top" :disabled="!editCfg.schedule_enabled">
+          <n-grid cols="1 m:3" responsive="screen" :x-gap="16">
+            <n-form-item-gi :label="t('deploy.scheduleStart')">
+              <n-time-picker
+                v-model:formatted-value="editCfg.schedule_start"
+                format="HH:mm"
+                value-format="HH:mm"
+                style="width: 100%"
+              />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.scheduleEnd')">
+              <n-time-picker
+                v-model:formatted-value="editCfg.schedule_end"
+                format="HH:mm"
+                value-format="HH:mm"
+                style="width: 100%"
+              />
+            </n-form-item-gi>
+
+            <n-form-item-gi :label="t('deploy.scheduleTimezone')">
+              <n-select
+                v-model:value="editCfg.schedule_timezone"
+                :options="timezoneOptions"
+                filterable
+                tag
+              />
+            </n-form-item-gi>
+          </n-grid>
+
+          <n-form-item :label="t('deploy.scheduleDays')">
+            <n-checkbox-group v-model:value="editCfg.schedule_days">
+              <n-space :size="14" wrap>
+                <n-checkbox v-for="d in weekdayOptions" :key="d.value" :value="d.value" :label="d.label" />
+              </n-space>
+            </n-checkbox-group>
+          </n-form-item>
+
+          <n-space align="center" :size="10">
+            <n-switch v-model:value="editCfg.schedule_auto_start" :disabled="!editCfg.schedule_enabled" />
+            <span>{{ t('deploy.scheduleAutoStart') }}</span>
+          </n-space>
+        </n-form>
+
+        <n-alert type="info" :show-icon="false" style="font-size: 12.5px">
+          {{ t('deploy.scheduleTip') }}
+        </n-alert>
+      </n-space>
     </n-card>
 
     <!-- HF GGUF Inspector Modal -->

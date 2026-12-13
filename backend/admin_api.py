@@ -45,9 +45,24 @@ def verify_admin(
 
 class OAuthCodePayload(BaseModel):
     code: str
+    account_id: str | None = None
+
+
+class AccountCreatePayload(BaseModel):
+    name: str
+    email: str = ""
+    note: str = ""
+
+
+class AccountUpdatePayload(BaseModel):
+    name: str | None = None
+    email: str | None = None
+    note: str | None = None
+    set_default: bool | None = None
 
 
 class ConfigPatchPayload(BaseModel):
+    account_id: str | None = None
     session: str | None = None
     gpu: str | None = None
     hf_repo: str | None = None
@@ -61,6 +76,12 @@ class ConfigPatchPayload(BaseModel):
     api_key: str | None = None
     hf_token: str | None = None
     idle_stop_minutes: int | None = None
+    schedule_enabled: bool | None = None
+    schedule_start: str | None = None
+    schedule_end: str | None = None
+    schedule_days: list[int] | None = None
+    schedule_timezone: str | None = None
+    schedule_auto_start: bool | None = None
 
 
 class InstanceCreatePayload(BaseModel):
@@ -144,13 +165,19 @@ async def get_status(refresh: bool = False):
 
 
 @admin_app.post("/api/admin/gpus/check", dependencies=[Depends(verify_admin)])
-async def check_gpus():
-    return await controller.check_gpu_availability(quiet=False)
+async def check_gpus(account_id: str | None = None):
+    try:
+        return await controller.check_gpu_availability(account_id=account_id, quiet=False)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @admin_app.post("/api/admin/sessions/stop-all", dependencies=[Depends(verify_admin)])
-async def stop_all_sessions():
-    return await controller.stop_all_sessions()
+async def stop_all_sessions(account_id: str | None = None):
+    try:
+        return await controller.stop_all_sessions(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @admin_app.get("/api/admin/hf/inspect", dependencies=[Depends(verify_admin)])
@@ -162,9 +189,11 @@ async def hf_inspect(repo: str = Query(..., min_length=3)):
 
 
 @admin_app.post("/api/admin/colab/oauth/start", dependencies=[Depends(verify_admin)])
-async def oauth_start():
+async def oauth_start(account_id: str | None = None):
     try:
-        return await controller.start_oauth_login()
+        return await controller.start_oauth_login(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -172,14 +201,121 @@ async def oauth_start():
 @admin_app.post("/api/admin/colab/oauth/submit", dependencies=[Depends(verify_admin)])
 async def oauth_submit(payload: OAuthCodePayload):
     try:
-        return await controller.submit_oauth_code(payload.code)
+        return await controller.submit_oauth_code(payload.code, account_id=payload.account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @admin_app.post("/api/admin/colab/logout", dependencies=[Depends(verify_admin)])
-async def colab_logout():
-    return await controller.logout()
+async def colab_logout(account_id: str | None = None):
+    try:
+        return await controller.logout(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ------------------------------------------------------------------
+# Multi-Account Google Colab Management & Quota
+# ------------------------------------------------------------------
+@admin_app.get("/api/admin/accounts", dependencies=[Depends(verify_admin)])
+async def list_accounts():
+    return controller.list_accounts()
+
+
+@admin_app.post("/api/admin/accounts", dependencies=[Depends(verify_admin)])
+async def create_account(payload: AccountCreatePayload):
+    try:
+        acc = controller.create_account(name=payload.name, email=payload.email, note=payload.note)
+        return {
+            "account": acc.to_snapshot_dict(
+                is_default=(acc.id == controller.default_account_id),
+                instance_count=0,
+            ),
+            "snapshot": controller.snapshot(),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.put("/api/admin/accounts/{account_id}", dependencies=[Depends(verify_admin)])
+async def update_account(account_id: str, payload: AccountUpdatePayload):
+    try:
+        acc = controller.update_account(account_id, payload.model_dump(exclude_none=True))
+        return {
+            "account": acc.to_snapshot_dict(
+                is_default=(acc.id == controller.default_account_id),
+                instance_count=sum(1 for i in controller.instances.values() if i.config.account_id == acc.id),
+            ),
+            "snapshot": controller.snapshot(),
+        }
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.delete("/api/admin/accounts/{account_id}", dependencies=[Depends(verify_admin)])
+async def delete_account(account_id: str):
+    try:
+        return await controller.delete_account(account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/refresh", dependencies=[Depends(verify_admin)])
+async def refresh_account(account_id: str):
+    try:
+        return await controller.refresh_account(account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/gpus/check", dependencies=[Depends(verify_admin)])
+async def check_account_gpus(account_id: str):
+    try:
+        return await controller.check_gpu_availability(account_id=account_id, quiet=False)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/oauth/start", dependencies=[Depends(verify_admin)])
+async def account_oauth_start(account_id: str):
+    try:
+        return await controller.start_oauth_login(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/oauth/submit", dependencies=[Depends(verify_admin)])
+async def account_oauth_submit(account_id: str, payload: OAuthCodePayload):
+    try:
+        return await controller.submit_oauth_code(payload.code, account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/logout", dependencies=[Depends(verify_admin)])
+async def account_logout(account_id: str):
+    try:
+        return await controller.logout(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/stop-all", dependencies=[Depends(verify_admin)])
+async def account_stop_all(account_id: str):
+    try:
+        return await controller.stop_all_sessions(account_id=account_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 # ------------------------------------------------------------------
@@ -189,7 +325,7 @@ async def colab_logout():
 async def list_instances():
     return {
         "default_instance_id": controller.default_instance_id,
-        "instances": [inst.to_snapshot_dict() for inst in controller.instances.values()],
+        "instances": [controller._instance_snapshot(inst) for inst in controller.instances.values()],
     }
 
 
@@ -208,7 +344,7 @@ async def create_instance(payload: InstanceCreatePayload):
         inst = controller.create_instance(data)
         if payload.auto_deploy:
             await controller.trigger_deploy(instance_id=inst.id)
-        return {"instance": inst.to_snapshot_dict(), "snapshot": controller.snapshot()}
+        return {"instance": controller._instance_snapshot(inst), "snapshot": controller.snapshot()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -230,7 +366,7 @@ async def update_instance(instance_id: str, payload: InstanceUpdatePayload):
             f"Configuration saved for '{inst.name}' (GPU={inst.config.gpu}, quant={inst.config.quant}).",
             instance_id=inst.id,
         )
-        return {"instance": inst.to_snapshot_dict(), "snapshot": controller.snapshot()}
+        return {"instance": controller._instance_snapshot(inst), "snapshot": controller.snapshot()}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

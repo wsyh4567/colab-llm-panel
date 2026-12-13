@@ -10,12 +10,15 @@ import {
   LanguageOutline,
   MoonOutline,
   OpenOutline,
+  PeopleOutline,
   RefreshOutline,
   SpeedometerOutline,
   SunnyOutline,
   TerminalOutline,
 } from '@vicons/ionicons5'
 import {
+  accounts,
+  authenticatedAccounts,
   busy,
   fetchStatus,
   initStore,
@@ -51,6 +54,7 @@ function renderIcon(icon: any) {
 
 const menuOptions = computed<MenuOption[]>(() => [
   { label: t('nav.overview'), key: 'overview', icon: renderIcon(SpeedometerOutline) },
+  { label: t('nav.accounts'), key: 'accounts', icon: renderIcon(PeopleOutline) },
   { label: t('nav.deploy'), key: 'deploy', icon: renderIcon(CloudUploadOutline) },
   { label: t('nav.keys'), key: 'keys', icon: renderIcon(KeyOutline) },
   { label: t('nav.logs'), key: 'logs', icon: renderIcon(TerminalOutline) },
@@ -201,6 +205,16 @@ onMounted(() => {
         </n-space>
 
         <n-space align="center" :size="8">
+          <n-tag
+            v-if="accounts.length > 0"
+            size="small"
+            :type="authenticatedAccounts.length > 0 ? 'success' : 'default'"
+            :bordered="false"
+            style="cursor: pointer"
+            @click="router.push({ name: 'accounts' })"
+          >
+            {{ t('layout.accountsCount', { auth: authenticatedAccounts.length, total: accounts.length }) }}
+          </n-tag>
           <n-tag v-if="state?.cu_balance !== null && state?.cu_balance !== undefined" size="small" :bordered="false">
             {{ t('layout.balance', { bal: state.cu_balance.toFixed(1), rate: (state.cu_rate || 0).toFixed(2) }) }}
           </n-tag>

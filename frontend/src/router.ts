@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import OverviewView from './views/OverviewView.vue'
+import AccountsView from './views/AccountsView.vue'
 import DeployView from './views/DeployView.vue'
 import ApiKeysView from './views/ApiKeysView.vue'
 import LogsView from './views/LogsView.vue'
@@ -9,6 +10,7 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', name: 'overview', component: OverviewView, meta: { titleKey: 'nav.overview' } },
+    { path: '/accounts', name: 'accounts', component: AccountsView, meta: { titleKey: 'nav.accounts' } },
     { path: '/deploy', name: 'deploy', component: DeployView, meta: { titleKey: 'nav.deploy' } },
     { path: '/keys', name: 'keys', component: ApiKeysView, meta: { titleKey: 'nav.keys' } },
     { path: '/logs', name: 'logs', component: LogsView, meta: { titleKey: 'nav.logs' } },

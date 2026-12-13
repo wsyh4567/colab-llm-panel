@@ -4,6 +4,7 @@ import {
   getSavedAdminToken,
   setSavedAdminToken,
   type ApiKeyRecord,
+  type ColabAccount,
   type DeployConfig,
   type LogEntry,
   type ModelInstance,
@@ -35,6 +36,7 @@ export const oauthUrl = ref('')
 export const selectedInstanceId = ref<string>('')
 
 export const form = reactive<DeployConfig>({
+  account_id: 'default',
   session: 'colab-llm',
   gpu: 'L4',
   hf_repo: 'unsloth/Qwen4-35B-A3B-GGUF',
@@ -48,12 +50,27 @@ export const form = reactive<DeployConfig>({
   api_key: '',
   hf_token: '',
   idle_stop_minutes: 0,
+  schedule_enabled: false,
+  schedule_start: '09:00',
+  schedule_end: '23:00',
+  schedule_days: [1, 2, 3, 4, 5, 6, 7],
+  schedule_timezone: 'Asia/Shanghai',
+  schedule_auto_start: true,
 })
 
 let eventSource: EventSource | null = null
 let pollTimer: number | null = null
 
 export const state = computed(() => snapshot.value?.state)
+export const accounts = computed<ColabAccount[]>(() => snapshot.value?.accounts || [])
+export const defaultAccountId = computed<string>(() => snapshot.value?.default_account_id || accounts.value[0]?.id || 'default')
+export const authenticatedAccounts = computed<ColabAccount[]>(() =>
+  accounts.value.filter((a) => a.runtime.authenticated)
+)
+export function getAccountById(accountId?: string | null): ColabAccount | undefined {
+  if (!accountId) return accounts.value.find((a) => a.id === defaultAccountId.value) || accounts.value[0]
+  return accounts.value.find((a) => a.id === accountId) || accounts.value[0]
+}
 export const instances = computed<ModelInstance[]>(() => snapshot.value?.instances || [])
 export const runningInstances = computed<ModelInstance[]>(() =>
   instances.value.filter((i) => i.runtime.service_accepting_traffic)
