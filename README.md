@@ -1,110 +1,236 @@
-# Colab LLM Panel (`colab-llm-panel`)
+<div align="center">
 
-通过 Google 官方 `google-colab-cli` **无头驱动 Google Colab GPU**（支持 **L4 / G4 96GB Blackwell / A100 / T4 / H100**），一套**单容器、双独立端口**的通用 GGUF 大模型部署管理平台与 OpenAI 兼容推理网关。
+<p>
+  <img src="./docs/assets/hero-banner.jpg" alt="Colab LLM Panel Hero Banner" width="100%" />
+</p>
 
-支持一键部署任意 Hugging Face GGUF 开源/量化模型（内置 Qwen4、Qwen3、Qwen3-Coder、DeepSeek-R1、QwQ、Gemma 4、Mistral、Llama-3.3 等 13 款主流预置仓库），自动编译最新 CUDA 版 `llama.cpp` (`llama-server`)，通过 Colab 原生 WebSocket-SSH 隧道免第三方内网穿透映射到本地，并提供基于 **Naive UI (Vue 3)** 的现代管理后台与独立全屏流式对话工作台。
+<h1>Colab LLM Panel</h1>
+
+<p>
+  <strong>无头驱动 Google Colab 云端 GPU 的多模型调度控制面、可观测性仪表盘 &amp; OpenAI 兼容网关</strong><br/>
+  <sub>单容器双端口隔离 · 多账号算力池 · 定时启停省钱护栏 · Rust + Tauri 2 六平台原生桌面壳</sub>
+</p>
+
+<p>
+  <a href="https://github.com/wsyh4567/colab-llm-panel/releases/latest">
+    <img src="https://img.shields.io/github/v/release/wsyh4567/colab-llm-panel?style=for-the-badge&color=6366f1&label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/wsyh4567/colab-llm-panel/actions/workflows/release-desktop.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/wsyh4567/colab-llm-panel/release-desktop.yml?style=for-the-badge&color=10b981&label=Desktop%20CI" alt="Desktop CI" />
+  </a>
+  <img src="https://img.shields.io/badge/Docker-361MB%20Slim-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
+  <img src="https://img.shields.io/badge/Desktop-Rust%20%2B%20Tauri%202-F97316?style=for-the-badge&logo=rust&logoColor=white" alt="Tauri 2" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-71717a?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a> · <a href="#-快速开始">快速部署</a> · <a href="#-桌面客户端下载六平台自动构建">桌面客户端</a> · <a href="#-系统架构">系统架构</a> · <a href="#-openai--codex-接入示例">接入示例</a>
+</p>
+
+</div>
 
 ---
 
-## 核心特性
+## ✨ 界面与核心体验一览
 
-- **双独立端口严格隔离**：单 Python 进程内并行运行两套隔离 FastAPI ASGI 应用，零 Redis / Nginx / 数据库依赖：
-  - **管理台端口**（默认 `18091`）：Naive UI Web 控制台 + `/api/admin/*`（支持可选 `ADMIN_TOKEN` 保护）
-  - **OpenAI API 端口**（默认 `18092`）：仅暴露 `/v1/*` 与 `/health`（零管理路由），支持 Bearer API Key 鉴权与流式反代
-- **零扣费可用 GPU 自动检测**：直连 Colab 官方 `ccu-info` 接口读取 `eligibleGpus`，自动识别当前账号可用显卡，不可用显卡灰显禁用并标注原因；同时实时展示云端实际运行 GPU、Compute Units 余额与实时小时费率
-- **通用 GGUF 模型部署 + 13 款预置 + 在线文件探测**：
-  - 下拉预置 `Qwen4` / `Qwen3` / `Qwen3-Coder` / `DeepSeek-R1` / `QwQ` / `Gemma 4` / `Mistral` / `Llama-3.3` 等主流 GGUF 仓库，同时支持直接键入任意 Hugging Face `owner/repo`
-  - 内置「探测仓库 GGUF」弹窗，实时列出目标仓库全部 `.gguf` 文件及精确体积；部署脚本内置通用量化智能回退与双分片自动识别
-  - 上下文窗口支持 9 档预设（`auto` / `8K` ~ `1M`）与自由输入
-- **完整生命周期控制与省钱护栏**：
-  - **开始 / 恢复服务**、**暂停转发 (503)**、**暂停并清显存**、**结束服务 (`colab stop`)**、**紧急清空全部会话 (`colab stop --all`)**
-  - 支持 **空闲自动释放 GPU**（倒计时无请求自动销毁 VM 停扣费）与 **SSH 隧道一键/断线自动重连**
-  - 内置远端 `nvidia-smi` 显存/温度/磁盘/`llama-server.log` 实时遥测
-- **独立全屏流式对话工作台 (`/chat` & `/chat?standalone=1`)**：
-  - SSE 流式打字机输出、Markdown 表格与代码块高亮、`<think>` 深度思考过程折叠、多轮历史会话持久化、可调 `max_tokens`（默认 `4096`，最高 `32768`）与随时中止生成
-- **多阶段轻量 Docker 构建**：构建阶段编译 Vue 3 静态资源，运行阶段仅含 `python:3.13-slim-bookworm` + `google-colab-cli` + `openssh-client`（不含 Node.js，不依赖外网 CDN），通过 Docker Named Volume 持久化 OAuth2 令牌与 SSH 密钥
+<div align="center">
+  <img src="./docs/assets/dashboard-showcase.jpg" alt="Colab LLM Panel Observability Dashboard & Desktop Client" width="100%" />
+  <p><sub>Vercel / Linear 极简精密风格双主题控制台 · 实时请求流量/Token/延迟可观测性仪表盘 · Rust 轻量桌面客户端</sub></p>
+</div>
+
+<br/>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📊 可观测性仪表盘</h3>
+      <p>实时记录每一次 OpenAI 网关与对话工作台的推理请求（持久化至 <code>usage_metrics.jsonl</code>），支持 <code>1H / 24H / 7D / 30D</code> 维度联动查看 <strong>RPM / TPM、平均与 P95 延迟、2xx/4xx/5xx 状态码、Token 趋势、模型占比与 API 密钥排行</strong>。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>👥 多账号算力池（隔离登录）</h3>
+      <p>支持绑定多个 Google Colab 账号，每个账号拥有独立隔离的 OAuth2 令牌与 SSH 密钥目录。直连 Colab 官方接口并发查询（速度提升 <strong>17×</strong>），自动汇总全账号 <strong>CU 总余额</strong>、实时小时耗率与可用 GPU 解锁矩阵。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🚀 任意 GGUF 多模型并发部署</h3>
+      <p>只要计算单元充足，可同时并发运行多台 GPU 会话（如 <code>L4</code> + <code>G4 96GB</code> + <code>A100</code>）。支持任意 Hugging Face GGUF 仓库与在线文件探测，自动编译最新 CUDA 版 <code>llama.cpp</code> 并按 GPU 架构缓存二进制复用以秒级重装。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🌙 白天启动 · 夜间自动释放 GPU</h3>
+      <p>内置精细化<strong>定时运行窗口</strong>（支持时区、生效星期、白天模式预设与手动释放当天防误拉起）以及<strong>空闲自动停机</strong>，夜间或闲置时自动销毁云端 VM，计费瞬间归零（<code>0.00 CU/hr</code>）。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🔐 双端口隔离与 API Key 鉴权</h3>
+      <p>单容器内运行两套物理隔离的 FastAPI 服务：<code>:18091</code> 仅提供管理台，<code>:18092</code> 仅暴露标准 <code>/v1/*</code> OpenAI 接口（兼容 <code>/v1/chat/completions</code> 与 <code>/v1/responses</code> / Codex）。支持多 API Key 增删改、模型范围授权与调用统计。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🖥️ Rust + Tauri 2 六平台原生壳</h3>
+      <p>仅 <strong>~2 MB</strong> 的轻量级原生桌面客户端，支持系统托盘常驻、多服务器书签切换、原生 CU 余额探测与独立对话窗口。GitHub Actions 自动构建 <strong>Windows / macOS / Linux（x86_64 &amp; ARM64）</strong> 全架构安装包。</p>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 快速开始（Docker Compose）
+## 🏗️ 系统架构
+
+<div align="center">
+  <img src="./docs/assets/architecture.jpg" alt="Colab LLM Panel System Architecture" width="100%" />
+</div>
+
+> **零第三方内网穿透**：基于 Google 官方 `google-colab-cli` 建立原生 WebSocket-SSH 持久化复用隧道（`ControlMaster`），直连云端 `llama-server`，免 frp / ngrok / Cloudflare Tunnel，兼顾隐私与稳定吞吐。
+
+---
+
+## 🚀 快速开始
+
+### 方式一：Docker Compose 一键部署服务端（推荐）
 
 ```bash
 git clone https://github.com/wsyh4567/colab-llm-panel.git
 cd colab-llm-panel
 
 cp .env.example .env
-# 按需编辑 .env（修改端口、设置 ADMIN_TOKEN / GATEWAY_API_KEY 或配置出网代理 COLAB_HTTP_PROXY）
+# 按需编辑 .env（自定义端口、ADMIN_TOKEN、出网代理 COLAB_HTTP_PROXY 等）
 
 docker compose up -d --build
 ```
 
-启动后访问：
-- **Web 管理控制台**：`http://127.0.0.1:18091`
-- **独立全屏对话工作台**：`http://127.0.0.1:18091/chat?standalone=1`
-- **独立 OpenAI API Base URL**：`http://127.0.0.1:18092/v1`
+部署完成后直接访问：
 
-### 首次使用流程
-1. 打开管理台 `http://127.0.0.1:18091`，点击 **「Google OAuth2 登录」**，在浏览器完成授权后将 Authorization Code 粘贴回页面提交。
-2. 进入左侧 **「GPU 与模型部署」**，系统会自动检测当前账号可用的 GPU，选择显卡（如 `L4`、`A100` 或 `G4 96GB`）、模型仓库、量化档位与上下文窗口。
-3. 点击 **「部署模型」**（切换新显卡时点击 **「切换 GPU 重建并部署」**），在 **「实时日志终端」** 观察远端编译与拉取进度。
-4. 状态变为 **「运行中」** 后，即可直接通过 `http://127.0.0.1:18092/v1` 接入任意 OpenAI 客户端（Cherry Studio / Chatbox / OneAPI / OpenAI SDK 等），或打开 `/chat` 开始流式对话。
-5. 使用完毕后点击 **「结束服务 (释放 GPU)」** 立即停止 Compute Units 计费。
+| 服务入口 | 默认地址 | 说明 |
+| :--- | :--- | :--- |
+| **Web 管理控制台** | `http://127.0.0.1:18091` | 数据总览、多账号算力池、模型部署、API 密钥与实时终端 |
+| **独立全屏对话工作台** | `http://127.0.0.1:18091/chat?standalone=1` | 支持多模型切换、Markdown/代码高亮、`<think>` 深度思考折叠 |
+| **OpenAI 兼容 API 网关** | `http://127.0.0.1:18092/v1` | 纯净推理端口（零管理路由），兼容 Codex / Cherry Studio / OpenAI SDK |
 
----
-
-## Colab GPU 自动配置参考
-
-| GPU | 显存 | 默认推荐量化 | 默认上下文 | 适用模型规模参考 |
-| :--- | :---: | :--- | :---: | :--- |
-| **`T4`** | 16 GB | `UD-Q2_K_XL` / `Q4_K_M` | `16384` | 7B–14B 稠密满血，或 30B MoE 轻量化 |
-| **`L4`** | 24 GB | `UD-IQ4_XS` / `Q4_K_M` | `32768` | 24B–35B (MoE/稠密) 4-bit 主力性价比档 |
-| **`A100`** | 40 / 80 GB | `UD-Q4_K_XL` / `UD-Q8_K_XL` | `65536` | 30B–70B 高质量高并发推理 |
-| **`G4`** | 96 GB Blackwell | `UD-Q8_K_XL` | `131072` | 35B 近无损 Q8 全显存 / 70B 高精度 + 超长上下文 |
-| **`H100`** | 80 GB | `UD-Q8_K_XL` | `65536` | 顶级吞吐（费率较高） |
+> 💡 **三步上手流程**：
+> 1. 打开管理台 → **「算力账号」** → 点击 **OAuth2 登录** 完成 Google 授权，系统自动拉取邮箱、CU 余额与可用显卡；
+> 2. 进入 **「模型实例」** → 选择显卡与 Hugging Face GGUF 仓库（支持在线探测仓库内所有 `.gguf` 文件）→ 点击 **部署此模型**；
+> 3. 状态变为 **运行中** 后，在 **「API 网关」** 创建密钥并复制 Base URL，即可接入任意 AI 客户端。
 
 ---
 
-## 纯 CLI 驱动方式（可选，Linux / WSL2）
+## 🖥️ 桌面客户端下载（六平台自动构建）
 
-项目同时保留了独立无头 CLI 脚本：
+前往 **[GitHub Releases 最新版本](https://github.com/wsyh4567/colab-llm-panel/releases/latest)** 下载对应架构的轻量桌面壳（安装包仅 **1.6 – 2.4 MB**），打开后填入你的 Docker 面板地址（例如 `http://192.168.88.18:18091`）即可直连：
+
+| 操作系统 | CPU 架构 | 安装包格式 | 便携版 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | `x86_64` | `.exe` (NSIS) / `.msi` | `windows-x64-portable.zip` |
+| **Windows** | `ARM64` | `.exe` (NSIS) | `windows-arm64-portable.zip` |
+| **macOS** | `Apple Silicon (ARM64)` | `aarch64.dmg` | — |
+| **macOS** | `Intel (x86_64)` | `x64.dmg` | — |
+| **Linux** | `x86_64` | `.deb` / `.AppImage` | `linux-x64-portable.tar.gz` |
+| **Linux** | `ARM64` | `.deb` | `linux-arm64-portable.tar.gz` |
+
+> 所有构建产物均由 [.github/workflows/release-desktop.yml](./.github/workflows/release-desktop.yml) 自动编译并附带 `SHA256SUMS.txt` 校验文件。
+
+---
+
+## ⚡ Colab GPU 规格与推荐模型对照
+
+| GPU 规格 | 显存 | 参考费率 | 默认推荐量化 | 推荐上下文 | 适用场景 |
+| :--- | :---: | :---: | :--- | :---: | :--- |
+| **`T4`** | 16 GB | ~1.2 CU/时 | `UD-Q2_K_XL` / `Q4_K_M` | `16K – 32K` | 7B–14B 稠密满血或 30B MoE 轻量推理 |
+| **`L4`** | 24 GB | ~2.7 CU/时 | `UD-IQ4_XS` / `Q4_K_M` | `32K – 128K` | **性价比主力**：Qwen4-35B-A3B / Qwen3-Coder 30B |
+| **`A100`** | 40 / 80 GB | ~5.4 CU/时 | `UD-Q4_K_XL` / `UD-Q8_K_XL` | `64K – 128K` | 30B–70B 高质量高并发推理 |
+| **`G4`** | 96 GB Blackwell | ~6.5 CU/时 | `UD-Q8_K_XL` | `128K – 256K` | **旗舰超大显存**：35B Q8 全显存 / DeepSeek-V4.1 / 70B+ |
+| **`H100`** | 80 GB | ~11.0 CU/时 | `UD-Q8_K_XL` | `64K – 128K` | 极限吞吐与超快首字延迟 |
+
+---
+
+## 🔌 OpenAI / Codex 接入示例
+
+<details open>
+<summary><b>Python OpenAI SDK</b></summary>
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:18092/v1",
+    api_key="sk-colab-your-key",  # 关闭鉴权时可填任意非空字符串
+)
+
+resp = client.chat.completions.create(
+    model="qwen4-35b-a3b-uncensored-heretic-v2",
+    messages=[{"role": "user", "content": "用三句话介绍 MoE 架构的优势"}],
+    stream=True,
+)
+for chunk in resp:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+</details>
+
+<details>
+<summary><b>cURL 快速验证</b></summary>
 
 ```bash
-# Linux / WSL2
-./colab-llm.sh auth
-./colab-llm.sh up --gpu L4 --repo unsloth/Qwen4-35B-A3B-GGUF
-./colab-llm.sh tunnel --port 18080
-./colab-llm.sh down
+curl http://127.0.0.1:18092/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-colab-your-key" \
+  -d '{
+    "model": "qwen4-35b-a3b-uncensored-heretic-v2",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 1024
+  }'
 ```
 
-Windows PowerShell 可通过 `colab-llm.ps1` 透传到 WSL2（可通过 `$env:WSL_DISTRO` 指定发行版）。
+</details>
+
+<details>
+<summary><b>OpenAI Codex CLI (<code>~/.codex/config.toml</code>)</b></summary>
+
+```toml
+model_provider = "colab"
+model = "qwen4-35b-a3b-uncensored-heretic-v2"
+
+[model_providers.colab]
+name = "Colab LLM Gateway"
+base_url = "http://192.168.88.18:18092/v1"
+wire_api = "responses"
+env_key = "COLAB_API_KEY"
+```
+
+</details>
 
 ---
 
-## 目录结构
+## 🗂️ 项目目录结构
 
 ```text
-├── backend/
-│   ├── main.py          # 双独立端口 Uvicorn 异步启动器 (8091 Admin + 8092 OpenAI Gateway)
-│   ├── controller.py    # Colab CLI / OAuth2 / GPU 检测 / 部署 / SSH 隧道 / 空闲停机核心状态机
-│   ├── admin_api.py     # 管理台 REST + SSE 日志流 + 流式对话 + 静态前端托管
-│   └── gateway_api.py   # 独立 OpenAI 透明流式反向代理网关
-├── frontend/            # Vue 3 + Vite + TypeScript + Naive UI + Markdown-it 管理台与 /chat 工作台
+colab-llm-panel/
+├── backend/                     # FastAPI 双端口异步控制面与 OpenAI 网关
+│   ├── main.py                  # 单进程双 ASGI 启动器 (:8091 Admin + :8092 Gateway)
+│   ├── controller.py            # 多账号算力池、模型调度、定时启停、SSH 复用与遥测统计
+│   ├── admin_api.py             # 管理台 REST API、SSE 日志流、可观测性分析与流式对话
+│   └── gateway_api.py           # 独立 OpenAI /v1/* 流式反代与 API Key 鉴权中间件
+├── frontend/                    # Vue 3 + Vite + TypeScript + Chart.js 控制台（Vercel/Linear 风格）
+├── desktop/                     # Rust + Tauri 2 跨平台轻量桌面客户端源码
 ├── remote/
-│   └── deploy_model.py  # 在 Colab GPU VM 内执行的通用 GGUF 模型部署、硬件适配与启停脚本
-├── Dockerfile           # 多阶段构建镜像
-├── docker-compose.yml   # 双端口编排与 Named Volume 持久化配置
-├── .env.example         # 环境变量配置模板
-├── colab-llm.sh         # 纯 CLI 无头驱动脚本
-└── colab-llm.ps1        # Windows PowerShell -> WSL2 包装脚本
+│   └── deploy_model.py          # Colab 云端自动化脚本（编译缓存、GGUF 动态解析、llama-server）
+├── .github/workflows/
+│   └── release-desktop.yml      # Win / macOS / Linux (x64 & ARM64) 六平台自动构建发布
+├── Dockerfile                   # 多阶段轻量镜像构建 (~361 MB)
+├── docker-compose.yml           # 双端口编排与持久化卷配置
+└── colab-llm.sh / .ps1          # 可选纯 CLI 无头驱动脚本
 ```
 
 ---
 
-## 安全与合规声明
+## 📄 安全与合规声明
 
-- 本项目仅作为 Google Colab 官方 CLI (`google-colab-cli`) 与开源推理引擎 (`llama.cpp`) 的自动化编排与管理工具。
-- 请遵守 Google Colab 服务条款、各开源模型的许可证协议以及当地法律法规，切勿对外公开暴露未鉴权的推理接口。
+- 本项目仅作为 Google 官方 CLI（`google-colab-cli`）与开源推理引擎（`llama.cpp`）的自动化编排与可观测性管理工具。
+- 请遵守 Google Colab 服务条款、各开源模型许可证协议及当地法律法规；对外暴露接口时务必开启 **API Key 鉴权** 与 `ADMIN_TOKEN` 保护。
 
-## License
-
-[MIT](./LICENSE)
+<div align="center">
+  <br/>
+  <sub>Released under the <a href="./LICENSE">MIT License</a> · Built with FastAPI, Vue 3, Chart.js &amp; Rust Tauri 2</sub>
+</div>
