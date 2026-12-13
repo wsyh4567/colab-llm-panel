@@ -24,6 +24,10 @@ venv/
 frontend/node_modules/
 frontend/dist/
 
+# Rust / Tauri Desktop build artifacts
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
 # OS & editor junk
 .DS_Store
 Thumbs.db

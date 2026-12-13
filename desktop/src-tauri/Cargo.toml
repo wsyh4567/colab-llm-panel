@@ -1,0 +1,27 @@
+[package]
+name = "colab-llm-desktop"
+version = "2.1.0"
+description = "Cross-platform Rust/Tauri 2 desktop client for Colab LLM Panel"
+authors = ["wsyh4567"]
+edition = "2021"
+
+[lib]
+name = "colab_llm_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

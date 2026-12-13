@@ -1,0 +1,179 @@
+name: Build & Release Desktop (Win/Linux/Mac x64 & ARM64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.1.0)'
+        required: true
+        default: 'v2.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            ext: windows-x64
+          - label: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+            ext: windows-arm64
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            ext: linux-x64
+          - label: linux-arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            bundles: deb
+            ext: linux-arm64
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bundles: dmg
+            ext: macos-arm64
+          - label: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            bundles: dmg
+            ext: macos-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK / Tray dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf \
+            file
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Build Tauri desktop bundles
+        working-directory: desktop/src-tauri
+        env:
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Collect release artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          TARGET_DIR="desktop/src-tauri/target/${{ matrix.target }}/release"
+          BUNDLE_DIR="${TARGET_DIR}/bundle"
+
+          # Copy installers (.deb, .AppImage, .dmg)
+          find "${BUNDLE_DIR}" -maxdepth 2 -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.dmg" \) | while read -r f; do
+            base="$(basename "$f")"
+            cp "$f" "dist-release/${base}"
+          done
+
+          # Also package standalone portable archive
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            tar -czf "dist-release/colab-llm-panel-${{ matrix.ext }}-portable.tar.gz" -C "${TARGET_DIR}" colab-llm-desktop
+          elif [ "${{ runner.os }}" = "macOS" ] && [ -d "${BUNDLE_DIR}/macos/Colab LLM Panel.app" ]; then
+            tar -czf "dist-release/colab-llm-panel-${{ matrix.ext }}.app.tar.gz" -C "${BUNDLE_DIR}/macos" "Colab LLM Panel.app"
+          fi
+
+          ls -lh dist-release/
+
+      - name: Collect release artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $targetDir = "desktop\src-tauri\target\${{ matrix.target }}\release"
+          $bundleDir = Join-Path $targetDir "bundle"
+
+          if (Test-Path $bundleDir) {
+            Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' } | ForEach-Object {
+              Copy-Item $_.FullName -Destination (Join-Path "dist-release" $_.Name)
+            }
+          }
+
+          $exePath = Join-Path $targetDir "colab-llm-desktop.exe"
+          if (Test-Path $exePath) {
+            Compress-Archive -Path $exePath -DestinationPath "dist-release\colab-llm-panel-${{ matrix.ext }}-portable.zip" -Force
+          }
+
+          Get-ChildItem dist-release
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: dist-release/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Colab LLM Panel ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: all-artifacts/*

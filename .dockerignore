@@ -1,5 +1,6 @@
 .git
 data/
+desktop/
 frontend/node_modules
 frontend/dist
 backend/__pycache__

@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab LLM Panel</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f6fa;
+      --card: #ffffff;
+      --subtle: #f8fafc;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: rgba(15, 23, 42, 0.1);
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --ok: #10b981;
+      --err: #ef4444;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --card: #121826;
+        --subtle: rgba(148, 163, 184, 0.08);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: rgba(148, 163, 184, 0.16);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 660px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px 30px;
+      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2563eb, #4f46e5);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 15px;
+      box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+    }
+    h1 { margin: 0; font-size: 18px; }
+    .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.12);
+      color: #3b82f6;
+      font-weight: 600;
+    }
+    .form-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 16px;
+      border-radius: 12px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+    }
+    label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
+    .row { display: flex; gap: 8px; }
+    input[type="text"], input[type="password"] {
+      flex: 1;
+      height: 38px;
+      padding: 0 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 13.5px;
+      outline: none;
+    }
+    input:focus { border-color: var(--primary); }
+    button {
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--primary); }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    button.primary:hover { background: var(--primary-hover); }
+    button.sm { height: 30px; padding: 0 10px; font-size: 12px; }
+    button.danger { color: var(--err); }
+    .status-bar {
+      font-size: 12.5px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .status-bar.ok { display: flex; background: rgba(16, 185, 129, 0.12); color: var(--ok); }
+    .status-bar.err { display: flex; background: rgba(239, 68, 68, 0.12); color: var(--err); }
+    .status-bar.info { display: flex; background: rgba(37, 99, 235, 0.12); color: #3b82f6; }
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .item-meta { min-width: 0; }
+    .item-name { font-weight: 600; font-size: 13.5px; }
+    .item-url { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; }
+    .footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div class="brand">
+        <div class="logo">GPU</div>
+        <div>
+          <h1>Colab LLM Panel 桌面客户端</h1>
+          <div class="sub">Rust + Tauri 2 轻量原生壳 · 随时从系统托盘切换服务器</div>
+        </div>
+      </div>
+      <span class="badge">v2.1.0</span>
+    </div>
+
+    <div class="form-box">
+      <label for="urlInput">控制台服务器地址（支持局域网 Docker 或本机服务）</label>
+      <div class="row">
+        <input id="urlInput" type="text" placeholder="例如：http://192.168.88.18:18091" />
+        <button id="probeBtn" type="button">检测连通</button>
+        <button id="connectBtn" class="primary" type="button">进入控制台</button>
+      </div>
+      <div class="row">
+        <input id="nameInput" type="text" placeholder="服务器备注名（可选，如：家里 NAS）" />
+        <input id="tokenInput" type="password" placeholder="ADMIN_TOKEN（如未开启可留空）" />
+      </div>
+      <div id="statusBar" class="status-bar"></div>
+    </div>
+
+    <div>
+      <label style="display:block; margin-bottom: 8px">已保存的服务器</label>
+      <div id="serverList" class="list"></div>
+    </div>
+
+    <div class="footer-row">
+      <label class="check">
+        <input id="autoConnectChk" type="checkbox" checked />
+        <span>下次启动自动连接上次使用的服务器</span>
+      </label>
+      <span>托盘右键可随时「切换服务器」或「打开独立对话」</span>
+    </div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI__?.core?.invoke;
+    const urlInput = document.getElementById('urlInput');
+    const nameInput = document.getElementById('nameInput');
+    const tokenInput = document.getElementById('tokenInput');
+    const autoConnectChk = document.getElementById('autoConnectChk');
+    const statusBar = document.getElementById('statusBar');
+    const serverList = document.getElementById('serverList');
+
+    let cfg = { servers: [], active_server_url: '', auto_connect: true, lang: 'zh' };
+
+    function setStatus(type, text) {
+      statusBar.className = 'status-bar ' + type;
+      statusBar.textContent = text;
+    }
+
+    function renderList() {
+      serverList.innerHTML = '';
+      for (const srv of cfg.servers) {
+        const el = document.createElement('div');
+        el.className = 'item';
+        el.innerHTML = `
+          <div class="item-meta">
+            <div class="item-name">${escapeHtml(srv.name)}</div>
+            <div class="item-url">${escapeHtml(srv.url)}</div>
+          </div>
+          <div class="row">
+            <button class="sm primary" data-act="connect">连接</button>
+            <button class="sm" data-act="chat">对话</button>
+            <button class="sm danger" data-act="del">删除</button>
+          </div>
+        `;
+        el.querySelector('[data-act="connect"]').onclick = () => {
+          urlInput.value = srv.url;
+          tokenInput.value = srv.admin_token || '';
+          doConnect(srv.url, srv.admin_token || '');
+        };
+        el.querySelector('[data-act="chat"]').onclick = () => {
+          invoke('open_chat_window', { url: srv.url }).catch((e) => setStatus('err', String(e)));
+        };
+        el.querySelector('[data-act="del"]').onclick = async () => {
+          cfg.servers = cfg.servers.filter((s) => s.id !== srv.id);
+          await invoke('save_config', { cfg });
+          renderList();
+        };
+        serverList.appendChild(el);
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    async function doProbe(url, token) {
+      if (!url.trim()) return null;
+      setStatus('info', '正在检测服务器连通性与算力状态...');
+      const res = await invoke('probe_server', { url: url.trim(), adminToken: token.trim() });
+      if (res.reachable) {
+        const bal = res.cu_balance != null ? ` · 余额 ${res.cu_balance.toFixed(1)} CU` : '';
+        setStatus('ok', `连接正常（${res.latency_ms} ms）· 账号 ${res.authenticated_accounts}/${res.total_accounts} · 在线模型 ${res.running_models}/${res.total_models}${bal}`);
+      } else {
+        setStatus('err', res.error || '无法连接目标服务器');
+      }
+      return res;
+    }
+
+    async function doConnect(url, token) {
+      const clean = url.trim().replace(/\/+$/, '');
+      if (!clean) {
+        setStatus('err', '请先输入服务器地址，例如 http://192.168.88.18:18091');
+        return;
+      }
+      const res = await doProbe(clean, token);
+      if (!res || !res.reachable) return;
+
+      const customName = nameInput.value.trim();
+      if (customName) {
+        const fullUrl = clean.startsWith('http') ? clean : 'http://' + clean;
+        const found = cfg.servers.find((s) => s.url.replace(/\/+$/, '') === fullUrl);
+        if (found) {
+          found.name = customName;
+          found.admin_token = token.trim();
+        } else {
+          cfg.servers.unshift({ id: 'srv_' + Date.now(), name: customName, url: fullUrl, admin_token: token.trim() });
+        }
+        cfg.auto_connect = autoConnectChk.checked;
+        await invoke('save_config', { cfg });
+      }
+      await invoke('connect_server', { url: clean, adminToken: token.trim() });
+    }
+
+    document.getElementById('probeBtn').onclick = () => doProbe(urlInput.value, tokenInput.value);
+    document.getElementById('connectBtn').onclick = () => doConnect(urlInput.value, tokenInput.value);
+    urlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') doConnect(urlInput.value, tokenInput.value);
+    });
+    autoConnectChk.onchange = async () => {
+      cfg.auto_connect = autoConnectChk.checked;
+      await invoke('save_config', { cfg });
+    };
+
+    async function boot() {
+      if (!invoke) return;
+      cfg = await invoke('load_config');
+      autoConnectChk.checked = Boolean(cfg.auto_connect);
+      urlInput.value = cfg.active_server_url || cfg.servers[0]?.url || 'http://192.168.88.18:18091';
+      renderList();
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('manual') !== '1' && cfg.auto_connect && cfg.active_server_url) {
+        const saved = cfg.servers.find((s) => s.url === cfg.active_server_url);
+        const res = await doProbe(cfg.active_server_url, saved?.admin_token || '');
+        if (res && res.reachable) {
+          await invoke('connect_server', { url: cfg.active_server_url, adminToken: saved?.admin_token || '' });
+        }
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
