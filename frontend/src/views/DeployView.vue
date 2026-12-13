@@ -4,7 +4,10 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, useDialog, useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
 import {
   AddOutline,
+  ChatbubblesOutline,
+  LinkOutline,
   PeopleOutline,
+  PowerOutline,
   RefreshOutline,
   RocketOutline,
   SaveOutline,
@@ -427,6 +430,44 @@ async function handleDeploy(recreateVm: boolean) {
   }
 }
 
+async function handleReconnectCurrent() {
+  if (!currentInst.value) return
+  busy.value = true
+  try {
+    applySnapshot(await api.reconnectInstanceTunnel(currentInst.value.id), false)
+    message.success(locale.value === 'zh' ? '已重连隧道' : 'Tunnel reconnected')
+  } catch (err: any) {
+    message.error(err.message || 'Reconnect failed')
+  } finally {
+    busy.value = false
+  }
+}
+
+function confirmStopCurrent() {
+  if (!currentInst.value) return
+  const inst = currentInst.value
+  dialog.error({
+    title: locale.value === 'zh' ? `释放「${inst.name}」的云端 GPU？` : `Release GPU for "${inst.name}"?`,
+    content:
+      locale.value === 'zh'
+        ? `将立即断开隧道并销毁会话「${inst.config.session}」，停止该实例计费。`
+        : `Terminates session "${inst.config.session}" immediately.`,
+    positiveText: t('common.confirm'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      busy.value = true
+      try {
+        applySnapshot(await api.stopInstance(inst.id), false)
+        message.success(locale.value === 'zh' ? '已释放云端 GPU' : 'Released GPU')
+      } catch (err: any) {
+        message.error(err.message || 'Stop failed')
+      } finally {
+        busy.value = false
+      }
+    },
+  })
+}
+
 function confirmDeleteInstance() {
   if (!currentInst.value) return
   const inst = currentInst.value
@@ -544,6 +585,37 @@ function confirmDeleteInstance() {
           >
             <template #icon><n-icon><RocketOutline /></n-icon></template>
             {{ t('deploy.deployReuse') }}
+          </n-button>
+          <n-button
+            v-if="!isCreatingNew && currentInst?.runtime.phase === 'running'"
+            size="small"
+            type="success"
+            secondary
+            @click="router.push({ name: 'chat', query: { instance: currentInst.id } })"
+          >
+            <template #icon><n-icon><ChatbubblesOutline /></n-icon></template>
+            {{ t('overview.btnChat') }}
+          </n-button>
+          <n-button
+            v-if="!isCreatingNew"
+            size="small"
+            secondary
+            :disabled="busy || !selectedAccountAuthed"
+            @click="handleReconnectCurrent"
+          >
+            <template #icon><n-icon><LinkOutline /></n-icon></template>
+            {{ t('overview.btnReconnect') }}
+          </n-button>
+          <n-button
+            v-if="!isCreatingNew"
+            size="small"
+            type="error"
+            secondary
+            :disabled="busy || !selectedAccountAuthed"
+            @click="confirmStopCurrent"
+          >
+            <template #icon><n-icon><PowerOutline /></n-icon></template>
+            {{ t('overview.btnStop') }}
           </n-button>
           <n-button
             v-if="!isCreatingNew"

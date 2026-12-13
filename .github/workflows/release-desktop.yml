@@ -42,12 +42,12 @@ jobs:
             bundles: deb
             ext: linux-arm64
           - label: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg
             ext: macos-arm64
           - label: macos-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             bundles: dmg
             ext: macos-x64

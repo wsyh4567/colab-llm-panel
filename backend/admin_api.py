@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import asdict
 from typing import Any
 
@@ -162,6 +163,15 @@ async def get_status(refresh: bool = False):
     if refresh:
         return await controller.refresh_status()
     return controller.snapshot()
+
+
+@admin_app.get("/api/admin/dashboard/analytics", dependencies=[Depends(verify_admin)])
+async def get_dashboard_analytics(
+    range: str = Query(default="24h"),
+    granularity: str = Query(default="auto"),
+    tz: str = Query(default="Asia/Shanghai"),
+):
+    return controller.get_dashboard_analytics(range_key=range, granularity=granularity, tz_name=tz)
 
 
 @admin_app.post("/api/admin/gpus/check", dependencies=[Depends(verify_admin)])
@@ -643,6 +653,7 @@ async def test_chat(req: QuickChatRequest):
 
 @admin_app.post("/api/admin/chat/stream", dependencies=[Depends(verify_admin)])
 async def stream_chat(req: StreamChatRequest):
+    t0 = time.perf_counter()
     inst = _resolve_chat_target(req.instance_id, req.model)
     controller.mark_api_activity(inst.id)
     payload: dict[str, Any] = {
@@ -663,7 +674,21 @@ async def stream_chat(req: StreamChatRequest):
     if not req.stream:
         r = await client.post(upstream_url, json=payload, timeout=300.0)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        usage = data.get("usage") or {}
+        controller.record_request_metric(
+            model=inst.model_alias,
+            instance_id=inst.id,
+            path="/v1/chat/completions",
+            status_code=r.status_code,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            total_tokens=int(usage.get("total_tokens") or 0),
+            stream=False,
+            source="console_chat",
+        )
+        return data
 
     try:
         upstream_req = client.build_request("POST", upstream_url, json=payload)
@@ -671,18 +696,74 @@ async def stream_chat(req: StreamChatRequest):
         if upstream_resp.status_code >= 400:
             err_body = (await upstream_resp.aread()).decode("utf-8", errors="replace")
             await upstream_resp.aclose()
+            controller.record_request_metric(
+                model=inst.model_alias,
+                instance_id=inst.id,
+                path="/v1/chat/completions",
+                status_code=upstream_resp.status_code,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                stream=True,
+                source="console_chat",
+                error=err_body[:200],
+            )
             raise HTTPException(status_code=upstream_resp.status_code, detail=err_body)
     except HTTPException:
         raise
     except Exception as exc:
+        controller.record_request_metric(
+            model=inst.model_alias,
+            instance_id=inst.id,
+            path="/v1/chat/completions",
+            status_code=502,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            stream=True,
+            source="console_chat",
+            error=str(exc),
+        )
         raise HTTPException(status_code=502, detail=f"连接推理隧道失败: {exc}")
 
     async def _gen():
+        prompt_toks = 0
+        comp_toks = 0
+        total_toks = 0
+        tail_buf = b""
         try:
             async for chunk in upstream_resp.aiter_raw():
                 yield chunk
+                if chunk:
+                    tail_buf = (tail_buf + chunk)[-16384:]
         finally:
             await upstream_resp.aclose()
+            try:
+                text = tail_buf.decode("utf-8", errors="ignore")
+                if '"usage"' in text:
+                    for raw_ln in reversed(text.splitlines()):
+                        ln = raw_ln.strip()
+                        if ln.startswith("data:"):
+                            ln = ln[5:].strip()
+                        if not ln or ln == "[DONE]" or '"usage"' not in ln:
+                            continue
+                        obj = json.loads(ln)
+                        usage = obj.get("usage")
+                        if isinstance(usage, dict):
+                            prompt_toks = int(usage.get("prompt_tokens") or 0)
+                            comp_toks = int(usage.get("completion_tokens") or 0)
+                            total_toks = int(usage.get("total_tokens") or (prompt_toks + comp_toks))
+                            break
+            except Exception:
+                pass
+            controller.record_request_metric(
+                model=inst.model_alias,
+                instance_id=inst.id,
+                path="/v1/chat/completions",
+                status_code=upstream_resp.status_code,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                prompt_tokens=prompt_toks,
+                completion_tokens=comp_toks,
+                total_tokens=total_toks,
+                stream=True,
+                source="console_chat",
+            )
 
     return StreamingResponse(
         _gen(),

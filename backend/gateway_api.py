@@ -129,11 +129,21 @@ async def proxy_openai_v1(path: str, request: Request):
     if request.method == "OPTIONS":
         return JSONResponse(status_code=200, content={})
 
+    t0 = time.perf_counter()
+    clean_path = path.strip("/")
+    req_path = f"/v1/{clean_path}" if clean_path else "/v1"
+
     key_record, auth_err = _authenticate(request)
     if auth_err is not None:
+        if clean_path != "models":
+            controller.record_request_metric(
+                model="-",
+                path=req_path,
+                status_code=401,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                error="Invalid or missing API key",
+            )
         return auth_err
-
-    clean_path = path.strip("/")
 
     # Aggregate GET /v1/models across all running model instances authorized for this API key
     if request.method == "GET" and clean_path == "models":
@@ -143,6 +153,7 @@ async def proxy_openai_v1(path: str, request: Request):
     body = await request.body()
     parsed_body: dict[str, Any] | None = None
     requested_model: str | None = None
+    is_stream_req = False
     if body and request.method in ("POST", "PUT", "PATCH"):
         try:
             parsed = json.loads(body)
@@ -150,6 +161,7 @@ async def proxy_openai_v1(path: str, request: Request):
                 parsed_body = parsed
                 if isinstance(parsed.get("model"), str):
                     requested_model = parsed["model"]
+                is_stream_req = bool(parsed.get("stream", False))
         except Exception:
             pass
 
@@ -158,6 +170,15 @@ async def proxy_openai_v1(path: str, request: Request):
 
     if target_inst is None:
         if reason == "no_running_models":
+            controller.record_request_metric(
+                model=requested_model or "-",
+                path=req_path,
+                status_code=503,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                api_key=key_record,
+                stream=is_stream_req,
+                error="No running inference models",
+            )
             return JSONResponse(
                 status_code=503,
                 content={
@@ -172,6 +193,15 @@ async def proxy_openai_v1(path: str, request: Request):
             for i in controller.get_running_instances()
             if controller.check_key_model_access(key_record, i)
         ]
+        controller.record_request_metric(
+            model=requested_model or "-",
+            path=req_path,
+            status_code=404,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            api_key=key_record,
+            stream=is_stream_req,
+            error=f"Model '{requested_model}' not running",
+        )
         return JSONResponse(
             status_code=404,
             content={
@@ -184,6 +214,16 @@ async def proxy_openai_v1(path: str, request: Request):
         )
 
     if not controller.check_key_model_access(key_record, target_inst):
+        controller.record_request_metric(
+            model=target_inst.model_alias,
+            instance_id=target_inst.id,
+            path=req_path,
+            status_code=403,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            api_key=key_record,
+            stream=is_stream_req,
+            error="API key not authorized for model",
+        )
         return JSONResponse(
             status_code=403,
             content={
@@ -235,6 +275,16 @@ async def proxy_openai_v1(path: str, request: Request):
         )
         upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
+        controller.record_request_metric(
+            model=target_inst.model_alias,
+            instance_id=target_inst.id,
+            path=req_path,
+            status_code=502,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            api_key=key_record,
+            stream=is_stream_req,
+            error=str(exc),
+        )
         return JSONResponse(
             status_code=502,
             content={
@@ -245,12 +295,52 @@ async def proxy_openai_v1(path: str, request: Request):
             },
         )
 
+    status_code = upstream_resp.status_code
+
     async def _stream_body():
+        prompt_toks = 0
+        comp_toks = 0
+        total_toks = 0
+        tail_buf = b""
         try:
             async for chunk in upstream_resp.aiter_raw():
                 yield chunk
+                if chunk:
+                    # Keep a small sliding tail (16KB) to extract OpenAI usage JSON without buffering full response
+                    tail_buf = (tail_buf + chunk)[-16384:]
         finally:
             await upstream_resp.aclose()
+            try:
+                text = tail_buf.decode("utf-8", errors="ignore")
+                if '"usage"' in text:
+                    for raw_ln in reversed(text.splitlines()):
+                        ln = raw_ln.strip()
+                        if ln.startswith("data:"):
+                            ln = ln[5:].strip()
+                        if not ln or ln == "[DONE]" or '"usage"' not in ln:
+                            continue
+                        obj = json.loads(ln)
+                        usage = obj.get("usage") or (obj.get("response") or {}).get("usage")
+                        if isinstance(usage, dict):
+                            prompt_toks = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                            comp_toks = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+                            total_toks = int(usage.get("total_tokens") or (prompt_toks + comp_toks))
+                            break
+            except Exception:
+                pass
+            controller.record_request_metric(
+                model=target_inst.model_alias,
+                instance_id=target_inst.id,
+                path=req_path,
+                status_code=status_code,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                prompt_tokens=prompt_toks,
+                completion_tokens=comp_toks,
+                total_tokens=total_toks,
+                api_key=key_record,
+                stream=is_stream_req,
+                error=f"HTTP {status_code}" if status_code >= 400 else "",
+            )
 
     resp_headers = {
         k: v
@@ -259,7 +349,7 @@ async def proxy_openai_v1(path: str, request: Request):
     }
     return StreamingResponse(
         _stream_body(),
-        status_code=upstream_resp.status_code,
+        status_code=status_code,
         headers=resp_headers,
         media_type=upstream_resp.headers.get("content-type"),
     )

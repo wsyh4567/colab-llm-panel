@@ -225,6 +225,80 @@ export interface LogEntry {
   instance_id?: string
 }
 
+export interface AnalyticsTrendPoint {
+  label: string
+  requests: number
+  errors: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  avg_duration_ms: number
+}
+
+export interface ModelDistItem {
+  model: string
+  requests: number
+  errors: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  avg_duration_ms: number
+  success_rate: number
+}
+
+export interface KeyDistItem {
+  key_name: string
+  requests: number
+  errors: number
+  total_tokens: number
+}
+
+export interface RecentRequestItem {
+  ts: string
+  model: string
+  api_key_name: string
+  path: string
+  status_code: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  duration_ms: number
+  tps: number
+  stream: boolean
+  source: string
+  error: string
+}
+
+export interface DashboardAnalytics {
+  range: string
+  granularity: string
+  summary: {
+    today_requests: number
+    today_errors: number
+    today_success_rate: number
+    total_requests: number
+    total_errors: number
+    range_requests: number
+    range_errors: number
+    range_success_rate: number
+    today_tokens: number
+    today_prompt_tokens: number
+    today_completion_tokens: number
+    total_tokens: number
+    total_prompt_tokens: number
+    total_completion_tokens: number
+    rpm: number
+    tpm: number
+    avg_duration_ms: number
+    p95_duration_ms: number
+    status_breakdown: { '2xx': number; '4xx': number; '5xx': number }
+  }
+  trend: AnalyticsTrendPoint[]
+  model_distribution: ModelDistItem[]
+  key_distribution: KeyDistItem[]
+  recent_requests: RecentRequestItem[]
+}
+
 const TOKEN_STORAGE_KEY = 'colab_llm_admin_token'
 
 export function getSavedAdminToken(): string {
@@ -273,6 +347,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   authMode: () => request<{ admin_token_required: boolean }>('/api/admin/auth-mode'),
   status: (refresh = false) => request<PanelSnapshot>(`/api/admin/status?refresh=${refresh}`),
+  dashboardAnalytics: (range = '24h', granularity = 'auto') =>
+    request<DashboardAnalytics>(
+      `/api/admin/dashboard/analytics?range=${encodeURIComponent(range)}&granularity=${encodeURIComponent(granularity)}`
+    ),
   checkGpus: (accountId?: string) =>
     request<PanelSnapshot>(
       accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/gpus/check` : '/api/admin/gpus/check',

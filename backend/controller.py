@@ -37,6 +37,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
 STATE_FILE = DATA_DIR / "panel_state.json"
+METRICS_FILE = DATA_DIR / "usage_metrics.jsonl"
 BIN_CACHE_DIR = DATA_DIR / "bin_cache"
 ACCOUNTS_DIR = DATA_DIR / "accounts"
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -430,6 +431,24 @@ class ApiKeyRecord:
 
 
 @dataclass
+class RequestMetric:
+    ts: float
+    model: str
+    instance_id: str = ""
+    api_key_id: str = ""
+    api_key_name: str = ""
+    path: str = "/v1/chat/completions"
+    status_code: int = 200
+    duration_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    stream: bool = False
+    source: str = "gateway"
+    error: str = ""
+
+
+@dataclass
 class InstanceRuntime:
     phase: str = "idle"  # idle | deploying | starting | running | paused | stopping | stopped | error
     active_gpu: str = ""
@@ -587,6 +606,7 @@ class ColabServiceController:
         self.require_api_key: bool = False
 
         self._logs: deque[dict[str, str]] = deque(maxlen=1000)
+        self._metrics: deque[RequestMetric] = deque(maxlen=20000)
         self._subscribers: set[asyncio.Queue[dict[str, str]]] = set()
 
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -596,6 +616,7 @@ class ColabServiceController:
         self._hf_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
         self._load_state()
+        self._load_metrics()
         self._rebuild_api_key_index()
         self._sync_aggregate_state()
 
@@ -945,6 +966,296 @@ class ColabServiceController:
 
     def _save_config(self) -> None:
         self._save_state()
+
+    # ------------------------------------------------------------------
+    # Request / Token / Latency Analytics (Sub2API / Codex2API Dashboard)
+    # ------------------------------------------------------------------
+    def _load_metrics(self) -> None:
+        if not METRICS_FILE.exists():
+            return
+        valid_fields = {f.name for f in RequestMetric.__dataclass_fields__.values()}
+        cutoff = time.time() - 30 * 86400
+        try:
+            lines = METRICS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            for raw_ln in lines[-20000:]:
+                raw_ln = raw_ln.strip()
+                if not raw_ln:
+                    continue
+                try:
+                    obj = json.loads(raw_ln)
+                    if isinstance(obj, dict) and float(obj.get("ts", 0)) >= cutoff:
+                        filtered = {k: v for k, v in obj.items() if k in valid_fields}
+                        self._metrics.append(RequestMetric(**filtered))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    def record_request_metric(
+        self,
+        *,
+        model: str,
+        path: str = "/v1/chat/completions",
+        status_code: int = 200,
+        duration_ms: float = 0.0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        stream: bool = False,
+        instance_id: str = "",
+        api_key: ApiKeyRecord | None = None,
+        source: str = "gateway",
+        error: str = "",
+    ) -> RequestMetric:
+        if total_tokens <= 0 and (prompt_tokens > 0 or completion_tokens > 0):
+            total_tokens = prompt_tokens + completion_tokens
+        rec = RequestMetric(
+            ts=time.time(),
+            model=(model or "unknown").strip(),
+            instance_id=instance_id,
+            api_key_id=api_key.id if api_key else "",
+            api_key_name=api_key.name if api_key else ("控制台对话" if source == "console_chat" else "匿名/免鉴权"),
+            path=path,
+            status_code=int(status_code),
+            duration_ms=round(max(0.0, float(duration_ms)), 1),
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            total_tokens=max(0, int(total_tokens)),
+            stream=bool(stream),
+            source=source,
+            error=(error or "")[:240],
+        )
+        self._metrics.append(rec)
+        try:
+            with METRICS_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        return rec
+
+    def get_dashboard_analytics(
+        self,
+        *,
+        range_key: str = "24h",
+        granularity: str = "auto",
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, Any]:
+        tz = _resolve_tz(tz_name)
+        now_ts = time.time()
+        now_local = datetime.fromtimestamp(now_ts, tz=tz)
+        today_start_ts = now_local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+        all_recs = list(self._metrics)
+        today_recs = [r for r in all_recs if r.ts >= today_start_ts]
+        recent_5m = [r for r in all_recs if r.ts >= now_ts - 300.0]
+
+        today_requests = len(today_recs)
+        today_errors = sum(1 for r in today_recs if r.status_code >= 400)
+        today_prompt = sum(r.prompt_tokens for r in today_recs)
+        today_completion = sum(r.completion_tokens for r in today_recs)
+        today_tokens = sum(r.total_tokens for r in today_recs)
+
+        total_requests = len(all_recs)
+        total_errors = sum(1 for r in all_recs if r.status_code >= 400)
+        total_prompt = sum(r.prompt_tokens for r in all_recs)
+        total_completion = sum(r.completion_tokens for r in all_recs)
+        total_tokens = sum(r.total_tokens for r in all_recs)
+
+        rpm = round(len(recent_5m) / 5.0, 2)
+        tpm = round(sum(r.total_tokens for r in recent_5m) / 5.0, 1)
+
+        # Range & bucket setup
+        rk = (range_key or "24h").lower()
+        if rk == "1h":
+            span_sec = 3600
+            step_sec = 300  # 12 x 5m buckets
+            fmt = "%H:%M"
+        elif rk == "7d":
+            span_sec = 7 * 86400
+            step_sec = 86400 if granularity != "hour" else 3600 * 6
+            fmt = "%m-%d" if step_sec >= 86400 else "%m-%d %H:00"
+        elif rk == "30d":
+            span_sec = 30 * 86400
+            step_sec = 86400
+            fmt = "%m-%d"
+        else:
+            rk = "24h"
+            span_sec = 24 * 3600
+            step_sec = 3600 if granularity != "day" else 86400
+            fmt = "%H:00" if step_sec < 86400 else "%m-%d"
+
+        range_start_ts = now_ts - span_sec
+        # Align start to bucket boundary
+        if step_sec >= 86400:
+            aligned_start = (now_local - timedelta(seconds=span_sec)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).timestamp()
+        else:
+            aligned_start = (int(range_start_ts) // step_sec) * step_sec
+
+        buckets: list[dict[str, Any]] = []
+        bucket_index: dict[int, dict[str, Any]] = {}
+        cur_t = aligned_start
+        while cur_t <= now_ts + 1:
+            idx = int((cur_t - aligned_start) // step_sec)
+            lbl = datetime.fromtimestamp(cur_t, tz=tz).strftime(fmt)
+            b = {
+                "label": lbl,
+                "ts": cur_t,
+                "requests": 0,
+                "errors": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "_dur_sum": 0.0,
+                "avg_duration_ms": 0.0,
+            }
+            buckets.append(b)
+            bucket_index[idx] = b
+            cur_t += step_sec
+
+        range_recs = [r for r in all_recs if r.ts >= aligned_start]
+        durations: list[float] = []
+        status_breakdown = {"2xx": 0, "4xx": 0, "5xx": 0}
+        by_model: dict[str, dict[str, Any]] = {}
+        by_key: dict[str, dict[str, Any]] = {}
+
+        for r in range_recs:
+            idx = int((r.ts - aligned_start) // step_sec)
+            b = bucket_index.get(idx)
+            if b is not None:
+                b["requests"] += 1
+                if r.status_code >= 400:
+                    b["errors"] += 1
+                b["prompt_tokens"] += r.prompt_tokens
+                b["completion_tokens"] += r.completion_tokens
+                b["total_tokens"] += r.total_tokens
+                b["_dur_sum"] += r.duration_ms
+
+            if r.duration_ms > 0:
+                durations.append(r.duration_ms)
+            if 200 <= r.status_code < 400:
+                status_breakdown["2xx"] += 1
+            elif 400 <= r.status_code < 500:
+                status_breakdown["4xx"] += 1
+            else:
+                status_breakdown["5xx"] += 1
+
+            ms = by_model.setdefault(
+                r.model,
+                {
+                    "model": r.model,
+                    "requests": 0,
+                    "errors": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "_dur_sum": 0.0,
+                },
+            )
+            ms["requests"] += 1
+            if r.status_code >= 400:
+                ms["errors"] += 1
+            ms["prompt_tokens"] += r.prompt_tokens
+            ms["completion_tokens"] += r.completion_tokens
+            ms["total_tokens"] += r.total_tokens
+            ms["_dur_sum"] += r.duration_ms
+
+            kname = r.api_key_name or "匿名"
+            ks = by_key.setdefault(
+                kname,
+                {"key_name": kname, "requests": 0, "errors": 0, "total_tokens": 0},
+            )
+            ks["requests"] += 1
+            if r.status_code >= 400:
+                ks["errors"] += 1
+            ks["total_tokens"] += r.total_tokens
+
+        trend_out = []
+        for b in buckets:
+            cnt = b["requests"]
+            trend_out.append({
+                "label": b["label"],
+                "requests": cnt,
+                "errors": b["errors"],
+                "prompt_tokens": b["prompt_tokens"],
+                "completion_tokens": b["completion_tokens"],
+                "total_tokens": b["total_tokens"],
+                "avg_duration_ms": round(b["_dur_sum"] / cnt, 1) if cnt > 0 else 0.0,
+            })
+
+        model_dist = []
+        for ms in by_model.values():
+            cnt = ms["requests"]
+            model_dist.append({
+                "model": ms["model"],
+                "requests": cnt,
+                "errors": ms["errors"],
+                "prompt_tokens": ms["prompt_tokens"],
+                "completion_tokens": ms["completion_tokens"],
+                "total_tokens": ms["total_tokens"],
+                "avg_duration_ms": round(ms["_dur_sum"] / cnt, 1) if cnt > 0 else 0.0,
+                "success_rate": round(((cnt - ms["errors"]) / cnt) * 100.0, 1) if cnt > 0 else 100.0,
+            })
+        model_dist.sort(key=lambda x: (x["total_tokens"], x["requests"]), reverse=True)
+
+        key_dist = sorted(by_key.values(), key=lambda x: (x["requests"], x["total_tokens"]), reverse=True)[:12]
+
+        durations.sort()
+        avg_dur = round(sum(durations) / len(durations), 1) if durations else 0.0
+        p95_dur = round(durations[int(len(durations) * 0.95) - 1], 1) if durations else 0.0
+        range_requests = len(range_recs)
+        range_errors = sum(1 for r in range_recs if r.status_code >= 400)
+
+        recent_out = []
+        for r in reversed(all_recs[-40:]):
+            dt_str = datetime.fromtimestamp(r.ts, tz=tz).strftime("%m-%d %H:%M:%S")
+            tps = round(r.completion_tokens / (r.duration_ms / 1000.0), 1) if (r.completion_tokens > 0 and r.duration_ms > 50) else 0.0
+            recent_out.append({
+                "ts": dt_str,
+                "model": r.model,
+                "api_key_name": r.api_key_name,
+                "path": r.path,
+                "status_code": r.status_code,
+                "prompt_tokens": r.prompt_tokens,
+                "completion_tokens": r.completion_tokens,
+                "total_tokens": r.total_tokens,
+                "duration_ms": r.duration_ms,
+                "tps": tps,
+                "stream": r.stream,
+                "source": r.source,
+                "error": r.error,
+            })
+
+        return {
+            "range": rk,
+            "granularity": "day" if step_sec >= 86400 else "hour",
+            "summary": {
+                "today_requests": today_requests,
+                "today_errors": today_errors,
+                "today_success_rate": round(((today_requests - today_errors) / today_requests) * 100.0, 1) if today_requests else 100.0,
+                "total_requests": max(total_requests, self.state.total_api_requests),
+                "total_errors": total_errors,
+                "range_requests": range_requests,
+                "range_errors": range_errors,
+                "range_success_rate": round(((range_requests - range_errors) / range_requests) * 100.0, 1) if range_requests else 100.0,
+                "today_tokens": today_tokens,
+                "today_prompt_tokens": today_prompt,
+                "today_completion_tokens": today_completion,
+                "total_tokens": total_tokens,
+                "total_prompt_tokens": total_prompt,
+                "total_completion_tokens": total_completion,
+                "rpm": rpm,
+                "tpm": tpm,
+                "avg_duration_ms": avg_dur,
+                "p95_duration_ms": p95_dur,
+                "status_breakdown": status_breakdown,
+            },
+            "trend": trend_out,
+            "model_distribution": model_dist,
+            "key_distribution": key_dist,
+            "recent_requests": recent_out,
+        }
 
     def _sync_aggregate_state(self) -> None:
         """Keep top-level RuntimeState coherent across multiple Colab accounts & model instances."""
