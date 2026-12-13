@@ -143,7 +143,7 @@ async def proxy_openai_v1(path: str, request: Request):
     body = await request.body()
     parsed_body: dict[str, Any] | None = None
     requested_model: str | None = None
-    if body:
+    if body and request.method in ("POST", "PUT", "PATCH"):
         try:
             parsed = json.loads(body)
             if isinstance(parsed, dict):
@@ -225,7 +225,7 @@ async def proxy_openai_v1(path: str, request: Request):
         if k.lower() not in ("host", "content-length", "connection", "authorization", "x-api-key")
     }
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0))
+    client = controller.local_http_client()
     try:
         req = client.build_request(
             method=request.method,
@@ -235,7 +235,6 @@ async def proxy_openai_v1(path: str, request: Request):
         )
         upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
-        await client.aclose()
         return JSONResponse(
             status_code=502,
             content={
@@ -252,7 +251,6 @@ async def proxy_openai_v1(path: str, request: Request):
                 yield chunk
         finally:
             await upstream_resp.aclose()
-            await client.aclose()
 
     resp_headers = {
         k: v

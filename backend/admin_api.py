@@ -622,13 +622,14 @@ async def test_chat(req: QuickChatRequest):
         "max_tokens": req.max_tokens,
     }
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            r = await client.post(
-                f"http://127.0.0.1:{inst.tunnel_port}/v1/chat/completions",
-                json=payload,
-            )
-            r.raise_for_status()
-            data = r.json()
+        client = controller.local_http_client()
+        r = await client.post(
+            f"http://127.0.0.1:{inst.tunnel_port}/v1/chat/completions",
+            json=payload,
+            timeout=120.0,
+        )
+        r.raise_for_status()
+        data = r.json()
         return {
             "instance_id": inst.id,
             "model": inst.model_alias,
@@ -657,26 +658,23 @@ async def stream_chat(req: StreamChatRequest):
         payload["top_p"] = req.top_p
 
     upstream_url = f"http://127.0.0.1:{inst.tunnel_port}/v1/chat/completions"
+    client = controller.local_http_client()
 
     if not req.stream:
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            r = await client.post(upstream_url, json=payload)
-            r.raise_for_status()
-            return r.json()
+        r = await client.post(upstream_url, json=payload, timeout=300.0)
+        r.raise_for_status()
+        return r.json()
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0))
     try:
         upstream_req = client.build_request("POST", upstream_url, json=payload)
         upstream_resp = await client.send(upstream_req, stream=True)
         if upstream_resp.status_code >= 400:
             err_body = (await upstream_resp.aread()).decode("utf-8", errors="replace")
             await upstream_resp.aclose()
-            await client.aclose()
             raise HTTPException(status_code=upstream_resp.status_code, detail=err_body)
     except HTTPException:
         raise
     except Exception as exc:
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"连接推理隧道失败: {exc}")
 
     async def _gen():
@@ -685,7 +683,6 @@ async def stream_chat(req: StreamChatRequest):
                 yield chunk
         finally:
             await upstream_resp.aclose()
-            await client.aclose()
 
     return StreamingResponse(
         _gen(),

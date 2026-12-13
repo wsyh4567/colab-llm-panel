@@ -11,17 +11,19 @@ RUN npm run build
 FROM python:3.13-slim-bookworm AS runtime
 
 RUN apt-get update -qq \
-    && apt-get install -y --no-install-recommends openssh-client curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends openssh-client ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
 
 WORKDIR /app
 
 COPY backend/requirements.txt ./backend/requirements.txt
-RUN pip install --no-cache-dir \
+RUN pip install --no-cache-dir --no-compile \
       -r backend/requirements.txt \
       google-colab-cli \
       "jupyter-kernel-client<1.0" \
-      keyrings.alt
+      keyrings.alt \
+    && find /usr/local/lib/python3.13/site-packages -type d -name "__pycache__" -exec rm -rf {} + \
+    && find /usr/local/lib/python3.13/site-packages -type f -name "*.pyc" -delete
 
 COPY backend/ ./backend/
 COPY remote/ ./remote/
@@ -37,6 +39,7 @@ ENV HOME=/data/home \
     ADMIN_PORT=8091 \
     API_HOST=0.0.0.0 \
     API_PORT=8092 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN mkdir -p /data/home/.ssh /data/home/.config /data/home/.local/share \

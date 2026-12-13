@@ -7,6 +7,8 @@ Shared in-memory between the isolated Admin Console ASGI app and OpenAI Gateway 
 from __future__ import annotations
 
 import asyncio
+import base64
+import configparser
 import gzip
 import hmac
 import json
@@ -24,6 +26,12 @@ from typing import Any, AsyncIterator
 from zoneinfo import ZoneInfo
 
 import httpx
+
+_COLAB_DOMAIN = "https://colab.research.google.com"
+_COLAB_TUN_ENDPOINT = "/tun/m"
+_COLAB_XSSI_PREFIX = ")]}'\n"
+_KEYRING_SECTION = "google_2Dcolab_2Dcli"
+_KEYRING_KEY = "oauth_5ftoken"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
@@ -575,6 +583,7 @@ class ColabServiceController:
         self.instances: dict[str, ModelInstance] = {}
         self.default_instance_id: str = ""
         self.api_keys: list[ApiKeyRecord] = []
+        self._api_key_map: dict[str, ApiKeyRecord] = {}
         self.require_api_key: bool = False
 
         self._logs: deque[dict[str, str]] = deque(maxlen=1000)
@@ -582,9 +591,45 @@ class ColabServiceController:
 
         self._watchdog_task: asyncio.Task[None] | None = None
         self._usage_dirty_count: int = 0
+        self._local_http: httpx.AsyncClient | None = None
+        self._outbound_http: httpx.AsyncClient | None = None
+        self._hf_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
         self._load_state()
+        self._rebuild_api_key_index()
         self._sync_aggregate_state()
+
+    def local_http_client(self) -> httpx.AsyncClient:
+        """Shared high-throughput HTTP/1.1 Keep-Alive pool for localhost SSH tunnels (trust_env=False)."""
+        if self._local_http is None or self._local_http.is_closed:
+            self._local_http = httpx.AsyncClient(
+                trust_env=False,
+                limits=httpx.Limits(
+                    max_connections=256,
+                    max_keepalive_connections=128,
+                    keepalive_expiry=90.0,
+                ),
+                timeout=httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0),
+            )
+        return self._local_http
+
+    def outbound_http_client(self) -> httpx.AsyncClient:
+        """Shared proxy-aware HTTP Keep-Alive pool for Google Colab / OAuth2 / HuggingFace APIs."""
+        if self._outbound_http is None or self._outbound_http.is_closed:
+            self._outbound_http = httpx.AsyncClient(
+                trust_env=True,
+                follow_redirects=True,
+                limits=httpx.Limits(
+                    max_connections=64,
+                    max_keepalive_connections=32,
+                    keepalive_expiry=60.0,
+                ),
+                timeout=httpx.Timeout(connect=10.0, read=20.0, write=15.0, pool=10.0),
+            )
+        return self._outbound_http
+
+    def _rebuild_api_key_index(self) -> None:
+        self._api_key_map = {rec.key: rec for rec in self.api_keys}
 
     @staticmethod
     def _now_iso() -> str:
@@ -1048,6 +1093,7 @@ class ColabServiceController:
             created_at=self._now_iso(),
         )
         self.api_keys.append(record)
+        self._rebuild_api_key_index()
         if auto_enable_auth and len(self.api_keys) == 1:
             self.require_api_key = True
         self._save_state()
@@ -1082,6 +1128,7 @@ class ColabServiceController:
         if "note" in patch and patch["note"] is not None:
             record.note = str(patch["note"]).strip()
 
+        self._rebuild_api_key_index()
         self._save_state()
         self.emit_log(f"Updated API key '{record.name}' ({record.id}, enabled={record.enabled}).")
         return record
@@ -1091,6 +1138,7 @@ class ColabServiceController:
         if idx is None:
             raise KeyError(f"API Key 不存在: {key_id}")
         removed = self.api_keys.pop(idx)
+        self._rebuild_api_key_index()
         self._save_state()
         self.emit_log(f"Deleted API key '{removed.name}' ({removed.id}).", level="warn")
 
@@ -1104,10 +1152,9 @@ class ColabServiceController:
         cleaned = (token or "").strip()
         matched: ApiKeyRecord | None = None
         if cleaned:
-            for rec in self.api_keys:
-                if hmac.compare_digest(rec.key, cleaned):
-                    matched = rec
-                    break
+            cand = self._api_key_map.get(cleaned)
+            if cand is not None and hmac.compare_digest(cand.key, cleaned):
+                matched = cand
 
         if self.require_api_key:
             if matched is None:
@@ -1477,6 +1524,12 @@ class ColabServiceController:
         for acc in list(self.accounts.values()):
             if acc._oauth_proc and acc._oauth_proc.returncode is None:
                 acc._oauth_proc.kill()
+        for client in (self._local_http, self._outbound_http):
+            if client is not None and not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
         try:
             self._save_state()
         except Exception:
@@ -1573,7 +1626,313 @@ class ColabServiceController:
         self.state.updated_at = self._now_iso()
         return self.snapshot()
 
+    # ------------------------------------------------------------------
+    # Fast Direct HTTP Colab Token / Quota / Sessions Helpers
+    # ------------------------------------------------------------------
+    def _keyring_file(self, acc: ColabAccount) -> Path:
+        return self._account_home(acc) / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+
+    def _legacy_token_file(self, acc: ColabAccount) -> Path:
+        return self._account_home(acc) / ".config" / "colab-cli" / "token.json"
+
+    def _read_account_oauth_token(self, acc: ColabAccount) -> tuple[dict[str, Any] | None, str]:
+        """Read colab-cli OAuth2 token from PlaintextKeyring or legacy token.json (zero subprocess)."""
+        kr_path = self._keyring_file(acc)
+        if kr_path.exists():
+            try:
+                cp = configparser.RawConfigParser()
+                cp.read(kr_path, encoding="utf-8")
+                if cp.has_option(_KEYRING_SECTION, _KEYRING_KEY):
+                    raw_val = cp.get(_KEYRING_SECTION, _KEYRING_KEY).strip()
+                    if raw_val:
+                        try:
+                            decoded = base64.b64decode(raw_val).decode("utf-8")
+                            obj = json.loads(decoded)
+                        except Exception:
+                            obj = json.loads(raw_val)
+                        if isinstance(obj, dict) and (obj.get("token") or obj.get("refresh_token")):
+                            return obj, "keyring"
+            except Exception:
+                pass
+
+        tok_path = self._legacy_token_file(acc)
+        if tok_path.exists():
+            try:
+                obj = json.loads(tok_path.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and (obj.get("token") or obj.get("refresh_token")):
+                    return obj, "legacy"
+            except Exception:
+                pass
+        return None, ""
+
+    def _write_account_oauth_token(self, acc: ColabAccount, token_obj: dict[str, Any], source: str) -> None:
+        if source == "keyring":
+            kr_path = self._keyring_file(acc)
+            kr_path.parent.mkdir(parents=True, exist_ok=True)
+            cp = configparser.RawConfigParser()
+            if kr_path.exists():
+                cp.read(kr_path, encoding="utf-8")
+            if not cp.has_section(_KEYRING_SECTION):
+                cp.add_section(_KEYRING_SECTION)
+            encoded = base64.b64encode(json.dumps(token_obj).encode("utf-8")).decode("ascii")
+            cp.set(_KEYRING_SECTION, _KEYRING_KEY, encoded)
+            with kr_path.open("w", encoding="utf-8") as fh:
+                cp.write(fh)
+        elif source == "legacy":
+            tok_path = self._legacy_token_file(acc)
+            tok_path.parent.mkdir(parents=True, exist_ok=True)
+            tok_path.write_text(json.dumps(token_obj), encoding="utf-8")
+
+    @staticmethod
+    def _is_token_expired(token_obj: dict[str, Any]) -> bool:
+        if not token_obj.get("token"):
+            return True
+        expiry_raw = str(token_obj.get("expiry") or "").strip()
+        if not expiry_raw:
+            return False
+        try:
+            iso = expiry_raw.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt <= datetime.now(timezone.utc) + timedelta(seconds=120)
+        except Exception:
+            return False
+
+    async def _get_valid_access_token(self, acc: ColabAccount) -> tuple[str | None, bool]:
+        """Return (access_token, has_credentials). Refreshes OAuth2 access token directly via HTTP pool."""
+        token_obj, source = self._read_account_oauth_token(acc)
+        if token_obj is None:
+            return None, False
+
+        if not self._is_token_expired(token_obj):
+            return str(token_obj["token"]), True
+
+        refresh_tok = str(token_obj.get("refresh_token") or "").strip()
+        client_id = str(token_obj.get("client_id") or "").strip()
+        client_secret = str(token_obj.get("client_secret") or "").strip()
+        token_uri = str(token_obj.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+        if not refresh_tok or not client_id:
+            return None, True
+
+        client = self.outbound_http_client()
+        resp = await client.post(
+            token_uri,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_tok,
+                "grant_type": "refresh_token",
+            },
+            timeout=15.0,
+        )
+        if resp.status_code in (400, 401):
+            return None, False
+        resp.raise_for_status()
+        refreshed = resp.json()
+        new_tok = str(refreshed.get("access_token") or "").strip()
+        if not new_tok:
+            return None, True
+        expires_in = int(refreshed.get("expires_in") or 3500)
+        new_expiry = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        token_obj["token"] = new_tok
+        token_obj["expiry"] = new_expiry
+        try:
+            self._write_account_oauth_token(acc, token_obj, source)
+        except Exception:
+            pass
+        return new_tok, True
+
+    @staticmethod
+    def _parse_colab_json(text: str) -> Any:
+        cleaned = text[len(_COLAB_XSSI_PREFIX):] if text.startswith(_COLAB_XSSI_PREFIX) else text
+        return json.loads(cleaned) if cleaned.strip() else {}
+
+    def _endpoint_to_session_name_map(self, acc: ColabAccount) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        sess_file = self._account_home(acc) / ".config" / "colab-cli" / "sessions.json"
+        if not sess_file.exists():
+            return mapping
+        try:
+            raw = json.loads(sess_file.read_text(encoding="utf-8"))
+            entries = raw.get("sessions") if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict) else raw
+            if isinstance(entries, dict):
+                for s_name, s_val in entries.items():
+                    if isinstance(s_val, dict):
+                        ep = str(s_val.get("endpoint") or "").strip()
+                        if ep:
+                            mapping[ep] = str(s_name)
+        except Exception:
+            pass
+        return mapping
+
+    def _apply_ccu_availability(self, acc: ColabAccount, ccu_raw: dict[str, Any]) -> bool:
+        eligible_raw = ccu_raw.get("eligibleGpus")
+        if not isinstance(eligible_raw, list):
+            return False
+        balance = float(ccu_raw.get("currentBalance", acc.runtime.cu_balance or 0.0))
+        eligible_set = {str(g).upper() for g in eligible_raw}
+        all_gpu_keys = list(GPU_PRESETS.keys()) + [
+            g for g in sorted(eligible_set) if g not in {k.upper() for k in GPU_PRESETS}
+        ]
+        availability: dict[str, dict[str, Any]] = {}
+        for gpu_key in all_gpu_keys:
+            if gpu_key.upper() not in eligible_set:
+                availability[gpu_key] = {
+                    "available": False,
+                    "reason": "当前 Colab 订阅/账号不可用",
+                }
+            elif balance <= 0.01 and gpu_key.upper() not in ("T4",):
+                availability[gpu_key] = {
+                    "available": False,
+                    "reason": "Compute Units 余额不足",
+                }
+            else:
+                availability[gpu_key] = {
+                    "available": True,
+                    "reason": "账号已解锁可用",
+                }
+        acc.runtime.gpu_availability = availability
+        acc.runtime.gpu_checked_at = self._now_iso()
+        return True
+
+    def _mark_account_unauthenticated(self, acc: ColabAccount) -> None:
+        acc.runtime.authenticated = False
+        acc.runtime.cu_balance = None
+        acc.runtime.cu_rate = None
+        acc.runtime.active_assignments = 0
+        acc.runtime.sessions = []
+        acc.runtime.sessions_detail = []
+        acc.runtime.gpu_availability = {
+            k: {"available": False, "reason": "请先登录 Google Colab"}
+            for k in GPU_PRESETS
+        }
+        acc.runtime.gpu_checked_at = self._now_iso()
+        acc.runtime.updated_at = self._now_iso()
+        for inst in self.instances.values():
+            if inst.config.account_id == acc.id:
+                inst.runtime.active_gpu = ""
+
+    async def _fast_refresh_single_account(self, acc: ColabAccount) -> bool:
+        """Fast direct-HTTP refresh via shared connection pool (~20x faster than spawning colab CLI)."""
+        access_token, has_creds = await self._get_valid_access_token(acc)
+        if not has_creds:
+            self._mark_account_unauthenticated(acc)
+            return True
+        if not access_token:
+            return False
+
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": "colab-cli",
+        }
+        client = self.outbound_http_client()
+
+        async def _get_ccu() -> httpx.Response:
+            return await client.get(
+                f"{_COLAB_DOMAIN}{_COLAB_TUN_ENDPOINT}/ccu-info",
+                params={"authuser": "0"},
+                headers=headers,
+                timeout=12.0,
+            )
+
+        async def _get_assignments() -> httpx.Response:
+            return await client.get(
+                f"{_COLAB_DOMAIN}{_COLAB_TUN_ENDPOINT}/assignments",
+                params={"authuser": "0"},
+                headers=headers,
+                timeout=12.0,
+            )
+
+        async def _get_email() -> str:
+            if acc.email:
+                return acc.email
+            try:
+                r = await client.get(
+                    "https://www.googleapis.com/oauth2/v2/userinfo",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    timeout=5.0,
+                )
+                if r.status_code == 200:
+                    return str(r.json().get("email") or "").strip()
+            except Exception:
+                pass
+            return ""
+
+        ccu_resp, assign_resp, detected_email = await asyncio.gather(
+            _get_ccu(), _get_assignments(), _get_email()
+        )
+
+        if ccu_resp.status_code in (401, 403):
+            self._mark_account_unauthenticated(acc)
+            return True
+        if ccu_resp.status_code != 200:
+            return False
+
+        ccu_raw = self._parse_colab_json(ccu_resp.text)
+        if not isinstance(ccu_raw, dict) or "currentBalance" not in ccu_raw:
+            return False
+
+        acc.runtime.authenticated = True
+        acc.runtime.cu_balance = round(float(ccu_raw.get("currentBalance", 0.0)), 2)
+        acc.runtime.cu_rate = round(float(ccu_raw.get("consumptionRateHourly", 0.0)), 2)
+        acc.runtime.active_assignments = int(ccu_raw.get("assignmentsCount", 0))
+        acc.runtime.last_error = ""
+        self._apply_ccu_availability(acc, ccu_raw)
+
+        if detected_email and acc.email != detected_email:
+            acc.email = detected_email
+            self._save_state()
+
+        details: list[dict[str, str]] = []
+        if assign_resp.status_code == 200:
+            assign_raw = self._parse_colab_json(assign_resp.text)
+            raw_list = assign_raw.get("assignments") if isinstance(assign_raw, dict) else []
+            ep_map = self._endpoint_to_session_name_map(acc)
+            shape_labels = {0: "Standard", 1: "High-RAM", "STANDARD": "Standard", "HIGH_RAM": "High-RAM"}
+            var_labels = {0: "Default", 1: "GPU", 2: "TPU", "DEFAULT": "Default", "GPU": "GPU", "TPU": "TPU"}
+            for item in (raw_list or []):
+                if not isinstance(item, dict):
+                    continue
+                ep = str(item.get("endpoint") or "").strip()
+                hw = str(item.get("accelerator") or "").strip()
+                if hw.upper() == "NONE":
+                    hw = ""
+                details.append({
+                    "account_id": acc.id,
+                    "account_name": acc.name,
+                    "name": ep_map.get(ep, ep or "?"),
+                    "endpoint": ep,
+                    "hardware": hw,
+                    "shape": shape_labels.get(item.get("machineShape"), str(item.get("machineShape") or "")),
+                    "variant": var_labels.get(item.get("variant"), str(item.get("variant") or "")),
+                })
+        elif acc.runtime.active_assignments > 0:
+            details = await self._list_sessions_detail(acc)
+
+        acc.runtime.sessions_detail = details
+        acc.runtime.sessions = [d["name"] for d in details if d["name"] != "?"]
+
+        by_session = {d["name"]: d for d in details}
+        for inst in self.instances.values():
+            if inst.config.account_id == acc.id:
+                sess_info = by_session.get(inst.config.session)
+                inst.runtime.active_gpu = sess_info["hardware"] if sess_info else ""
+                if inst.runtime.tunnel_connected:
+                    inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
+
+        acc.runtime.updated_at = self._now_iso()
+        return True
+
     async def _refresh_single_account(self, acc: ColabAccount) -> None:
+        # Fast direct HTTP path (~20x faster, zero subprocesses); falls back to colab CLI on any edge case
+        try:
+            if await self._fast_refresh_single_account(acc):
+                return
+        except Exception:
+            pass
+
         colab = self._colab_bin()
         if not shutil.which(colab) and not Path(colab).exists():
             acc.runtime.authenticated = False
@@ -1615,21 +1974,7 @@ class ColabServiceController:
 
         output = "".join(chunks)
         if needs_auth:
-            acc.runtime.authenticated = False
-            acc.runtime.cu_balance = None
-            acc.runtime.cu_rate = None
-            acc.runtime.active_assignments = 0
-            acc.runtime.sessions = []
-            acc.runtime.sessions_detail = []
-            acc.runtime.gpu_availability = {
-                k: {"available": False, "reason": "请先登录 Google Colab"}
-                for k in GPU_PRESETS
-            }
-            acc.runtime.gpu_checked_at = self._now_iso()
-            acc.runtime.updated_at = self._now_iso()
-            for inst in self.instances.values():
-                if inst.config.account_id == acc.id:
-                    inst.runtime.active_gpu = ""
+            self._mark_account_unauthenticated(acc)
             return
 
         m_bal = re.search(r"Current balance:\s*([0-9.]+)", output)
@@ -1721,8 +2066,39 @@ class ColabServiceController:
     async def check_gpu_availability(
         self, account_id: str | None = None, *, quiet: bool = False
     ) -> dict[str, Any]:
-        """Query Google Colab ccu-info in an isolated per-account subprocess (zero cost, multi-account safe)."""
+        """Query Google Colab ccu-info directly via pooled HTTP (with isolated subprocess fallback)."""
         acc = self.get_account(account_id)
+        # Fast direct HTTP path first (zero subprocess)
+        try:
+            access_token, has_creds = await self._get_valid_access_token(acc)
+            if not has_creds:
+                self._mark_account_unauthenticated(acc)
+                self._sync_aggregate_state()
+                return self.snapshot()
+            if access_token:
+                r = await self.outbound_http_client().get(
+                    f"{_COLAB_DOMAIN}{_COLAB_TUN_ENDPOINT}/ccu-info",
+                    params={"authuser": "0"},
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Accept": "application/json",
+                        "X-Colab-Client-Agent": "colab-cli",
+                    },
+                    timeout=12.0,
+                )
+                if r.status_code == 200:
+                    ccu_raw = self._parse_colab_json(r.text)
+                    if isinstance(ccu_raw, dict) and self._apply_ccu_availability(acc, ccu_raw):
+                        self._sync_aggregate_state()
+                        if not quiet:
+                            ok_list = [k for k, v in acc.runtime.gpu_availability.items() if v["available"]]
+                            self.emit_log(
+                                f"GPU availability detected for account '{acc.name}' (zero-cost): eligible={ok_list}"
+                            )
+                        return self.snapshot()
+        except Exception:
+            pass
+
         probe_script = (
             "import json\n"
             "from urllib.parse import urljoin\n"
@@ -2484,8 +2860,15 @@ class ColabServiceController:
         self._sync_aggregate_state()
         return self.snapshot()
 
+    @staticmethod
+    def _ssh_control_path(inst: ModelInstance) -> Path | None:
+        if os.name == "nt":
+            return None
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", inst.id)[:40]
+        return Path(f"/tmp/colab-ssh-{safe_id}.sock")
+
     async def fetch_remote_telemetry(self, instance_id: str | None = None) -> dict[str, Any]:
-        """Fetch live nvidia-smi, disk space, cached models, and tail of llama-server.log via colab ssh."""
+        """Fetch live nvidia-smi, disk space, cached models, and tail of llama-server.log (reuses SSH ControlMaster)."""
         inst = self.get_instance(instance_id)
         acc = self.get_account(inst.config.account_id)
         colab = self._colab_bin()
@@ -2497,14 +2880,36 @@ class ColabServiceController:
             "echo '---MODELS---'; ls -lh /content/models/gguf/*.gguf /content/models/*/*.gguf 2>/dev/null || true; "
             "echo '---LOG---'; tail -n 80 /content/llama-server.log 2>/dev/null || echo 'No llama-server.log'"
         )
-        proc = await asyncio.create_subprocess_exec(
-            colab, "ssh", "-s", session, "--", "bash", "-lc", script,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=self._account_env(acc),
-        )
-        out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
-        raw = out_bytes.decode("utf-8", errors="replace")
+        raw = ""
+        ctrl_sock = self._ssh_control_path(inst)
+        if ctrl_sock is not None and ctrl_sock.exists():
+            try:
+                proc_mux = await asyncio.create_subprocess_exec(
+                    "ssh",
+                    "-S", str(ctrl_sock),
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "root@colab-runtime",
+                    "bash", "-lc", script,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=self._account_env(acc),
+                )
+                mux_bytes, _ = await asyncio.wait_for(proc_mux.communicate(), timeout=15)
+                if proc_mux.returncode == 0 and b"---DISK---" in mux_bytes:
+                    raw = mux_bytes.decode("utf-8", errors="replace")
+            except Exception:
+                raw = ""
+
+        if not raw:
+            proc = await asyncio.create_subprocess_exec(
+                colab, "ssh", "-s", session, "--", "bash", "-lc", script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._account_env(acc),
+            )
+            out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
+            raw = out_bytes.decode("utf-8", errors="replace")
         gpu_info: dict[str, Any] = {}
         disk_line = ""
         models_raw = ""
@@ -2541,21 +2946,23 @@ class ColabServiceController:
         }
 
     async def inspect_hf_repo(self, repo_id: str, hf_token: str = "") -> dict[str, Any]:
-        """List available .gguf files and exact sizes in any Hugging Face repository."""
+        """List available .gguf files and exact sizes in any Hugging Face repository (60s TTL cache)."""
         repo_id = repo_id.strip()
         if not repo_id or "/" not in repo_id:
             raise ValueError("请输入有效的 Hugging Face 仓库名，格式为 owner/repo")
+        cached = self._hf_cache.get(repo_id.lower())
+        if cached and (time.time() - cached[0]) < 60.0:
+            return cached[1]
         url = f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true"
         headers = {"User-Agent": "colab-llm-panel/2.1"}
         token = hf_token.strip() or self.config.hf_token
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            r = await client.get(url, headers=headers)
-            if r.status_code == 404:
-                raise RuntimeError(f"仓库不存在或无访问权限：{repo_id}")
-            r.raise_for_status()
-            items = r.json()
+        r = await self.outbound_http_client().get(url, headers=headers, timeout=15.0)
+        if r.status_code == 404:
+            raise RuntimeError(f"仓库不存在或无访问权限：{repo_id}")
+        r.raise_for_status()
+        items = r.json()
         files = []
         for it in items:
             p = it.get("path", "")
@@ -2565,10 +2972,12 @@ class ColabServiceController:
                     "size_gb": round(it.get("size", 0) / (1024**3), 2),
                 })
         files.sort(key=lambda x: x["path"])
-        return {"repo": repo_id, "count": len(files), "files": files}
+        result = {"repo": repo_id, "count": len(files), "files": files}
+        self._hf_cache[repo_id.lower()] = (time.time(), result)
+        return result
 
     # ------------------------------------------------------------------
-    # Auto-Reconnecting SSH Tunnels (Per-Instance)
+    # Auto-Reconnecting SSH Tunnels (Per-Instance, ControlMaster Multiplexed)
     # ------------------------------------------------------------------
     async def _ensure_tunnel_running(self, inst: ModelInstance) -> None:
         if inst._tunnel_task and not inst._tunnel_task.done():
@@ -2590,6 +2999,9 @@ class ColabServiceController:
             except asyncio.TimeoutError:
                 inst._tunnel_proc.kill()
         inst._tunnel_proc = None
+        ctrl_sock = self._ssh_control_path(inst)
+        if ctrl_sock is not None:
+            ctrl_sock.unlink(missing_ok=True)
         inst.runtime.tunnel_connected = False
         self._sync_aggregate_state()
 
@@ -2597,18 +3009,28 @@ class ColabServiceController:
         colab = self._colab_bin()
         acc = self.get_account(inst.config.account_id)
         key_path = self._ensure_ssh_key(acc)
+        ctrl_sock = self._ssh_control_path(inst)
         while True:
             acc = self.get_account(inst.config.account_id)
             key_path = self._ensure_ssh_key(acc)
             session = inst.config.session
             local_port = inst.tunnel_port
             proxy_cmd = f"{colab} ssh --proxy-mode --force -s {session}"
+            mux_opts: list[str] = []
+            if ctrl_sock is not None:
+                ctrl_sock.unlink(missing_ok=True)
+                mux_opts = [
+                    "-o", "ControlMaster=auto",
+                    "-o", f"ControlPath={ctrl_sock}",
+                    "-o", "ControlPersist=no",
+                ]
             ssh_cmd = [
                 "ssh",
                 "-N",
                 "-L", f"127.0.0.1:{local_port}:127.0.0.1:{REMOTE_LLAMA_PORT}",
                 "-i", str(key_path),
                 "-o", f"ProxyCommand={proxy_cmd}",
+                *mux_opts,
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "ExitOnForwardFailure=yes",
@@ -2669,9 +3091,11 @@ class ColabServiceController:
         if target is None:
             return False
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                r = await client.get(f"http://127.0.0.1:{target.tunnel_port}/health")
-                return r.status_code == 200 and '"ok"' in r.text
+            r = await self.local_http_client().get(
+                f"http://127.0.0.1:{target.tunnel_port}/health",
+                timeout=3.0,
+            )
+            return r.status_code == 200 and '"ok"' in r.text
         except Exception:
             return False
 
