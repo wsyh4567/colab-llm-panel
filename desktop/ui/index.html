@@ -7,25 +7,41 @@
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f4f6fa;
-      --card: #ffffff;
-      --subtle: #f8fafc;
-      --text: #0f172a;
-      --muted: #64748b;
-      --border: rgba(15, 23, 42, 0.1);
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --subtle: #f4f4f5;
+      --hover: #ececef;
+      --text: #09090b;
+      --secondary: #52525b;
+      --muted: #71717a;
+      --border: rgba(9, 9, 11, 0.09);
+      --border-strong: rgba(9, 9, 11, 0.16);
+      --primary: #18181b;
+      --primary-text: #ffffff;
+      --brand: #4f46e5;
       --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.12);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.13);
       --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.12);
+      --term-bg: #09090b;
+      --term-text: #e4e4e7;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0b0f17;
-        --card: #121826;
-        --subtle: rgba(148, 163, 184, 0.08);
-        --text: #f1f5f9;
-        --muted: #94a3b8;
-        --border: rgba(148, 163, 184, 0.16);
+        --bg: #09090b;
+        --surface: #111114;
+        --subtle: #18181b;
+        --hover: #222226;
+        --text: #fafafa;
+        --secondary: #a1a1aa;
+        --muted: #71717a;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.16);
+        --primary: #fafafa;
+        --primary-text: #09090b;
+        --brand: #6366f1;
       }
     }
     * { box-sizing: border-box; }
@@ -34,298 +50,622 @@
       min-height: 100vh;
       background: var(--bg);
       color: var(--text);
-      font-family: 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', sans-serif;
+      font-size: 13.5px;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 28px;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
     }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .shell {
       width: 100%;
-      max-width: 660px;
-      background: var(--card);
+      max-width: 720px;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 28px 30px;
-      box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+      border-radius: 14px;
+      padding: 24px 26px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
       display: flex;
       flex-direction: column;
-      gap: 20px;
+      gap: 18px;
     }
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+      flex-wrap: wrap;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
-    .logo {
-      width: 40px;
-      height: 40px;
-      border-radius: 11px;
-      background: linear-gradient(135deg, #2563eb, #4f46e5);
+    .brand { display: flex; align-items: center; gap: 11px; }
+    .emblem {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--primary);
+      color: var(--primary-text);
       display: flex;
       align-items: center;
       justify-content: center;
-      color: #fff;
       font-weight: 800;
-      font-size: 15px;
-      box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+      font-size: 13px;
+      letter-spacing: -0.02em;
     }
-    h1 { margin: 0; font-size: 18px; }
-    .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
-    .badge {
-      font-size: 11.5px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: rgba(37, 99, 235, 0.12);
-      color: #3b82f6;
-      font-weight: 600;
-    }
-    .form-box {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      padding: 16px;
-      border-radius: 12px;
+    h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .seg {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 9px;
       background: var(--subtle);
       border: 1px solid var(--border);
+      gap: 2px;
     }
-    label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
-    .row { display: flex; gap: 8px; }
-    input[type="text"], input[type="password"] {
-      flex: 1;
-      height: 38px;
+    .seg button {
+      height: 30px;
       padding: 0 12px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--card);
+      border: none;
+      background: transparent;
+      color: var(--secondary);
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--surface);
       color: var(--text);
-      font-size: 13.5px;
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .check-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .check-row:first-child { padding-top: 0; }
+    .check-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+    .dot.err { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+    .check-title { font-size: 13px; font-weight: 600; color: var(--text); }
+    .check-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+    .pill {
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; flex-shrink: 0;
+    }
+    .pill.ok { background: var(--ok-soft); color: var(--ok); }
+    .pill.warn { background: var(--warn-soft); color: var(--warn); }
+    .pill.err { background: var(--err-soft); color: var(--err); }
+    .pill.neutral { background: var(--subtle); color: var(--secondary); }
+    .notice-box {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--secondary);
+      line-height: 1.6;
+    }
+    .notice-box strong { color: var(--text); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    @media (max-width: 600px) { .grid2 { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    label { font-size: 11.5px; color: var(--secondary); font-weight: 500; }
+    input[type="text"], input[type="password"], input[type="number"], select {
+      height: 35px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      font-family: inherit;
       outline: none;
     }
-    input:focus { border-color: var(--primary); }
-    button {
-      height: 38px;
-      padding: 0 16px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background: var(--card);
+    input:focus, select:focus { border-color: var(--brand); }
+    .btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
       color: var(--text);
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.15s ease;
-    }
-    button:hover { border-color: var(--primary); }
-    button.primary {
-      background: var(--primary);
-      border-color: var(--primary);
-      color: #fff;
-    }
-    button.primary:hover { background: var(--primary-hover); }
-    button.sm { height: 30px; padding: 0 10px; font-size: 12px; }
-    button.danger { color: var(--err); }
-    .status-bar {
       font-size: 12.5px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: opacity 0.14s ease, border-color 0.14s ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--text); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+    .btn.brand { background: var(--brand); border-color: var(--brand); color: #fff; }
+    .btn.sm { height: 30px; padding: 0 10px; font-size: 12px; }
+    .btn.danger { color: var(--err); }
+    .status-banner {
+      display: none;
       padding: 10px 12px;
       border-radius: 9px;
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .status-bar.ok { display: flex; background: rgba(16, 185, 129, 0.12); color: var(--ok); }
-    .status-bar.err { display: flex; background: rgba(239, 68, 68, 0.12); color: var(--err); }
-    .status-bar.info { display: flex; background: rgba(37, 99, 235, 0.12); color: #3b82f6; }
-    .list { display: flex; flex-direction: column; gap: 8px; }
-    .item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 11px 14px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--card);
-    }
-    .item-meta { min-width: 0; }
-    .item-name { font-weight: 600; font-size: 13.5px; }
-    .item-url { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; }
-    .footer-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
       font-size: 12px;
-      color: var(--muted);
+      line-height: 1.5;
+      white-space: pre-wrap;
     }
-    .check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .status-banner.ok { display: block; background: var(--ok-soft); color: var(--ok); }
+    .status-banner.err { display: block; background: var(--err-soft); color: var(--err); }
+    .status-banner.info { display: block; background: rgba(99, 102, 241, 0.12); color: var(--brand); }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .step {
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+    .step.active { border-color: var(--brand); color: var(--text); font-weight: 600; }
+    .step.done { border-color: var(--ok); color: var(--ok); }
+    .term {
+      display: none;
+      background: var(--term-bg);
+      color: var(--term-text);
+      border-radius: 9px;
+      padding: 10px 12px;
+      height: 148px;
+      overflow-y: auto;
+      font-size: 11.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .term.show { display: block; }
+    .opts-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--secondary);
+    }
+    .chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .srv-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border);
+    }
+    .srv-name { font-weight: 600; font-size: 13px; }
+    .srv-url { font-size: 11.5px; color: var(--muted); }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <div class="shell">
     <div class="header">
       <div class="brand">
-        <div class="logo">GPU</div>
+        <div class="emblem">CL</div>
         <div>
-          <h1>Colab LLM Panel 桌面客户端</h1>
-          <div class="sub">Rust + Tauri 2 轻量原生壳 · 随时从系统托盘切换服务器</div>
+          <h1>Colab LLM Panel</h1>
+          <div class="sub">开箱即用独立桌面版 · 内置双端口控制面，免 Docker / 免 WSL</div>
         </div>
       </div>
-      <span class="badge">v2.1.0</span>
-    </div>
 
-    <div class="form-box">
-      <label for="urlInput">控制台服务器地址（支持局域网 Docker 或本机服务）</label>
-      <div class="row">
-        <input id="urlInput" type="text" placeholder="例如：http://192.168.88.18:18091" />
-        <button id="probeBtn" type="button">检测连通</button>
-        <button id="connectBtn" class="primary" type="button">进入控制台</button>
+      <div class="seg">
+        <button id="tabLocal" class="active">本机独立运行</button>
+        <button id="tabRemote">连接远程服务器</button>
       </div>
-      <div class="row">
-        <input id="nameInput" type="text" placeholder="服务器备注名（可选，如：家里 NAS）" />
-        <input id="tokenInput" type="password" placeholder="ADMIN_TOKEN（如未开启可留空）" />
+    </div>
+
+    <!-- =================================================================
+         TAB 1: LOCAL STANDALONE MODE (Bundled Binary + External Colab CLI)
+         ================================================================= -->
+    <div id="paneLocal" style="display:flex;flex-direction:column;gap:14px;">
+      <!-- Environment Checklist -->
+      <div class="card">
+        <div class="check-row">
+          <div class="check-left">
+            <span id="dotSidecar" class="dot"></span>
+            <div>
+              <div class="check-title">内置本地控制面引擎 (colab-llm-server)</div>
+              <div id="descSidecar" class="check-desc">正在检测内置二进制组件...</div>
+            </div>
+          </div>
+          <span id="pillSidecar" class="pill neutral">检测中</span>
+        </div>
+
+        <div class="check-row">
+          <div class="check-left">
+            <span id="dotSsh" class="dot"></span>
+            <div>
+              <div class="check-title">OpenSSH 隧道组件 (原生 WebSocket-SSH)</div>
+              <div id="descSsh" class="check-desc">用于直连 Google Colab 云端 GPU 节点，无需 WSL 或第三方穿透</div>
+            </div>
+          </div>
+          <span id="pillSsh" class="pill neutral">检测中</span>
+        </div>
+
+        <div class="check-row">
+          <div class="check-left">
+            <span id="dotColab" class="dot"></span>
+            <div>
+              <div class="check-title">Google Colab CLI（外部按需下载组件）</div>
+              <div id="descColab" class="check-desc">遵循 Google 许可，不打包在客户端内，安装至应用独立隔离目录</div>
+            </div>
+          </div>
+          <span id="pillColab" class="pill neutral">检测中</span>
+        </div>
       </div>
-      <div id="statusBar" class="status-bar"></div>
+
+      <!-- External Dependency Download Explanation & Controls -->
+      <div id="cliWizardBox" class="notice-box">
+        <strong>外部依赖说明：</strong>
+        首次在本机运行需要在线下载 Google 官方 <code>google-colab-cli</code>（约 15 MB）到本地独立隔离环境，<strong>不污染系统 Python、不需要 Docker 或 WSL</strong>。如系统未安装 Python，将自动拉取轻量 <code>uv</code> 运行时完成安装；后续支持一键升级或卸载。
+      </div>
+
+      <!-- Proxy & Mirror & Port Settings -->
+      <div class="card">
+        <div class="grid2">
+          <div class="field">
+            <label for="proxyInput">HTTP / HTTPS 代理（可选，国内访问 Google / PyPI 建议填写）</label>
+            <input id="proxyInput" type="text" placeholder="http://127.0.0.1:7890" />
+          </div>
+          <div class="field">
+            <label for="mirrorSelect">PyPI 下载源（仅用于外部依赖下载）</label>
+            <select id="mirrorSelect">
+              <option value="">PyPI 官方源 (pypi.org)</option>
+              <option value="https://pypi.tuna.tsinghua.edu.cn/simple">清华大学镜像源 (国内加速)</option>
+              <option value="https://mirrors.aliyun.com/pypi/simple/">阿里云镜像源 (国内加速)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="opts-row">
+          <label class="chk">
+            <input id="lanChk" type="checkbox" />
+            <span>允许局域网访问本机 OpenAI 网关 (<code class="mono">:18092</code>)</span>
+          </label>
+          <label class="chk">
+            <input id="autoLocalChk" type="checkbox" checked />
+            <span>下次启动自动拉起本地引擎并进入控制台</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Live Install Progress & Logs -->
+      <div id="installSteps" class="steps hidden">
+        <div id="st1" class="step">1. 运行时准备</div>
+        <div id="st2" class="step">2. 隔离环境</div>
+        <div id="st3" class="step">3. 下载 Colab CLI</div>
+        <div id="st4" class="step">4. 校验完成</div>
+      </div>
+      <div id="installLog" class="term mono"></div>
+      <div id="localStatus" class="status-banner"></div>
+
+      <!-- Primary Actions -->
+      <div class="btn-row" style="justify-content: space-between;">
+        <div class="btn-row">
+          <button id="btnInstallCli" class="btn brand">一键下载安装 Google Colab CLI</button>
+          <button id="btnStartLocal" class="btn primary">启动并进入本地控制台</button>
+        </div>
+        <div class="btn-row">
+          <button id="btnReinstallCli" class="btn sm hidden">更新 / 重装 CLI</button>
+          <button id="btnUninstallCli" class="btn sm danger hidden">卸载外部 CLI</button>
+          <button id="btnRecheck" class="btn sm">重新检测</button>
+        </div>
+      </div>
     </div>
 
-    <div>
-      <label style="display:block; margin-bottom: 8px">已保存的服务器</label>
-      <div id="serverList" class="list"></div>
-    </div>
+    <!-- =================================================================
+         TAB 2: REMOTE DOCKER / SERVER MODE (Optional)
+         ================================================================= -->
+    <div id="paneRemote" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="card">
+        <div class="field">
+          <label for="remoteUrl">远程面板地址（例如局域网 Docker / NAS / PVE 节点）</label>
+          <div class="btn-row">
+            <input id="remoteUrl" type="text" style="flex:1" placeholder="http://192.168.88.18:18091" />
+            <button id="btnProbe" class="btn">测试连通</button>
+            <button id="btnConnect" class="btn primary">进入控制台</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="remoteToken">管理令牌 ADMIN_TOKEN（未配置可留空）</label>
+          <input id="remoteToken" type="password" placeholder="可选" />
+        </div>
+      </div>
 
-    <div class="footer-row">
-      <label class="check">
-        <input id="autoConnectChk" type="checkbox" checked />
-        <span>下次启动自动连接上次使用的服务器</span>
-      </label>
-      <span>托盘右键可随时「切换服务器」或「打开独立对话」</span>
+      <div id="remoteStatus" class="status-banner"></div>
+
+      <div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;font-weight:600;">已保存的远程服务器书签</div>
+        <div id="bookmarkList" class="list"></div>
+      </div>
     </div>
   </div>
 
   <script>
-    const invoke = window.__TAURI__?.core?.invoke;
-    const urlInput = document.getElementById('urlInput');
-    const nameInput = document.getElementById('nameInput');
-    const tokenInput = document.getElementById('tokenInput');
-    const autoConnectChk = document.getElementById('autoConnectChk');
-    const statusBar = document.getElementById('statusBar');
-    const serverList = document.getElementById('serverList');
+    const tauriCore = window.__TAURI__?.core;
+    const tauriEvent = window.__TAURI__?.event;
+    const invoke = tauriCore ? tauriCore.invoke : null;
 
-    let cfg = { servers: [], active_server_url: '', auto_connect: true, lang: 'zh' };
+    let cfg = null;
+    let envInfo = null;
+    let busy = false;
+    const isManual = new URLSearchParams(window.location.search).get('manual') === '1';
 
-    function setStatus(type, text) {
-      statusBar.className = 'status-bar ' + type;
-      statusBar.textContent = text;
+    const el = (id) => document.getElementById(id);
+
+    function setTab(mode) {
+      const local = mode === 'local';
+      el('tabLocal').classList.toggle('active', local);
+      el('tabRemote').classList.toggle('active', !local);
+      el('paneLocal').classList.toggle('hidden', !local);
+      el('paneRemote').classList.toggle('hidden', local);
     }
 
-    function renderList() {
-      serverList.innerHTML = '';
-      for (const srv of cfg.servers) {
-        const el = document.createElement('div');
-        el.className = 'item';
-        el.innerHTML = `
-          <div class="item-meta">
-            <div class="item-name">${escapeHtml(srv.name)}</div>
-            <div class="item-url">${escapeHtml(srv.url)}</div>
+    function setBanner(id, kind, text) {
+      const box = el(id);
+      box.className = 'status-banner' + (kind ? ' ' + kind : '');
+      box.textContent = text || '';
+    }
+
+    function appendLog(line) {
+      const term = el('installLog');
+      term.classList.add('show');
+      term.textContent += (term.textContent ? '\n' : '') + line;
+      term.scrollTop = term.scrollHeight;
+    }
+
+    function setStep(n) {
+      el('installSteps').classList.remove('hidden');
+      for (let i = 1; i <= 4; i++) {
+        const s = el('st' + i);
+        s.classList.remove('active', 'done');
+        if (i < n) s.classList.add('done');
+        else if (i === n) s.classList.add('active');
+      }
+    }
+
+    function renderEnv(info) {
+      envInfo = info;
+      // Sidecar
+      el('dotSidecar').className = 'dot ' + (info.sidecar_found ? 'ok' : 'err');
+      el('pillSidecar').className = 'pill ' + (info.sidecar_found ? 'ok' : 'err');
+      el('pillSidecar').textContent = info.backend_running ? '运行中' : (info.sidecar_found ? '已内置' : '缺失');
+      el('descSidecar').textContent = info.sidecar_found
+        ? `独立二进制已就绪 · 管理端口 ${info.local_admin_url} · 网关 ${info.local_api_url}`
+        : '未找到内置控制面二进制 colab-llm-server（开发调试模式可先运行 scripts/build_sidecar.py）';
+
+      // OpenSSH
+      el('dotSsh').className = 'dot ' + (info.openssh_found ? 'ok' : 'warn');
+      el('pillSsh').className = 'pill ' + (info.openssh_found ? 'ok' : 'warn');
+      el('pillSsh').textContent = info.openssh_found ? '已就绪' : '未检测到';
+      el('descSsh').textContent = info.openssh_found
+        ? `已检测到原生 OpenSSH (${info.openssh_path})`
+        : '未在系统 PATH 中找到 ssh，请先启用 Windows 可选功能 OpenSSH Client 或安装 openssh-client';
+
+      // Google Colab CLI (external)
+      el('dotColab').className = 'dot ' + (info.colab_cli_installed ? 'ok' : 'warn');
+      el('pillColab').className = 'pill ' + (info.colab_cli_installed ? 'ok' : 'warn');
+      el('pillColab').textContent = info.colab_cli_installed
+        ? (info.colab_cli_version || '已安装')
+        : '待外部下载';
+      el('descColab').textContent = info.colab_cli_installed
+        ? `外部隔离组件已就绪 (${info.colab_cli_path})`
+        : (info.system_python_found || info.uv_found
+            ? '尚未安装 google-colab-cli，点击下方按钮从 PyPI 一键下载至隔离目录'
+            : '未检测到系统 Python，点击下方按钮将自动拉取轻量 uv 运行时并下载 google-colab-cli');
+
+      // Toggle primary CTA emphasis
+      el('cliWizardBox').classList.toggle('hidden', info.colab_cli_installed);
+      el('btnInstallCli').classList.toggle('hidden', info.colab_cli_installed);
+      el('btnReinstallCli').classList.toggle('hidden', !info.colab_cli_installed);
+      el('btnUninstallCli').classList.toggle('hidden', !info.colab_cli_managed);
+      el('btnStartLocal').disabled = !info.sidecar_found || busy;
+    }
+
+    function renderBookmarks() {
+      const box = el('bookmarkList');
+      box.innerHTML = '';
+      (cfg?.servers || []).forEach((s, idx) => {
+        const div = document.createElement('div');
+        div.className = 'srv-item';
+        div.innerHTML = `
+          <div>
+            <div class="srv-name">${s.name || s.url}</div>
+            <div class="srv-url mono">${s.url}</div>
           </div>
-          <div class="row">
-            <button class="sm primary" data-act="connect">连接</button>
-            <button class="sm" data-act="chat">对话</button>
-            <button class="sm danger" data-act="del">删除</button>
-          </div>
-        `;
-        el.querySelector('[data-act="connect"]').onclick = () => {
-          urlInput.value = srv.url;
-          tokenInput.value = srv.admin_token || '';
-          doConnect(srv.url, srv.admin_token || '');
+          <div class="btn-row">
+            <button class="btn sm primary" data-act="go" data-idx="${idx}">连接</button>
+            <button class="btn sm" data-act="chat" data-idx="${idx}">对话</button>
+            <button class="btn sm danger" data-act="del" data-idx="${idx}">删除</button>
+          </div>`;
+        box.appendChild(div);
+      });
+      box.querySelectorAll('button').forEach((b) => {
+        b.onclick = async () => {
+          const idx = Number(b.dataset.idx);
+          const item = cfg.servers[idx];
+          if (!item) return;
+          if (b.dataset.act === 'go') {
+            el('remoteUrl').value = item.url;
+            el('remoteToken').value = item.admin_token || '';
+            await doConnectRemote();
+          } else if (b.dataset.act === 'chat') {
+            await invoke('open_chat_window', { url: item.url });
+          } else if (b.dataset.act === 'del') {
+            cfg.servers.splice(idx, 1);
+            await invoke('save_config', { cfg });
+            renderBookmarks();
+          }
         };
-        el.querySelector('[data-act="chat"]').onclick = () => {
-          invoke('open_chat_window', { url: srv.url }).catch((e) => setStatus('err', String(e)));
-        };
-        el.querySelector('[data-act="del"]').onclick = async () => {
-          cfg.servers = cfg.servers.filter((s) => s.id !== srv.id);
-          await invoke('save_config', { cfg });
-          renderList();
-        };
-        serverList.appendChild(el);
-      }
+      });
     }
 
-    function escapeHtml(s) {
-      return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    }
-
-    async function doProbe(url, token) {
-      if (!url.trim()) return null;
-      setStatus('info', '正在检测服务器连通性与算力状态...');
-      const res = await invoke('probe_server', { url: url.trim(), adminToken: token.trim() });
-      if (res.reachable) {
-        const bal = res.cu_balance != null ? ` · 余额 ${res.cu_balance.toFixed(1)} CU` : '';
-        setStatus('ok', `连接正常（${res.latency_ms} ms）· 账号 ${res.authenticated_accounts}/${res.total_accounts} · 在线模型 ${res.running_models}/${res.total_models}${bal}`);
-      } else {
-        setStatus('err', res.error || '无法连接目标服务器');
-      }
-      return res;
-    }
-
-    async function doConnect(url, token) {
-      const clean = url.trim().replace(/\/+$/, '');
-      if (!clean) {
-        setStatus('err', '请先输入服务器地址，例如 http://192.168.88.18:18091');
-        return;
-      }
-      const res = await doProbe(clean, token);
-      if (!res || !res.reachable) return;
-
-      const customName = nameInput.value.trim();
-      if (customName) {
-        const fullUrl = clean.startsWith('http') ? clean : 'http://' + clean;
-        const found = cfg.servers.find((s) => s.url.replace(/\/+$/, '') === fullUrl);
-        if (found) {
-          found.name = customName;
-          found.admin_token = token.trim();
-        } else {
-          cfg.servers.unshift({ id: 'srv_' + Date.now(), name: customName, url: fullUrl, admin_token: token.trim() });
-        }
-        cfg.auto_connect = autoConnectChk.checked;
-        await invoke('save_config', { cfg });
-      }
-      await invoke('connect_server', { url: clean, adminToken: token.trim() });
-    }
-
-    document.getElementById('probeBtn').onclick = () => doProbe(urlInput.value, tokenInput.value);
-    document.getElementById('connectBtn').onclick = () => doConnect(urlInput.value, tokenInput.value);
-    urlInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') doConnect(urlInput.value, tokenInput.value);
-    });
-    autoConnectChk.onchange = async () => {
-      cfg.auto_connect = autoConnectChk.checked;
+    async function persistLocalOpts() {
+      if (!cfg || !invoke) return;
+      cfg.mode = 'local';
+      cfg.proxy_url = el('proxyInput').value.trim();
+      cfg.pypi_index = el('mirrorSelect').value;
+      cfg.lan_access = el('lanChk').checked;
+      cfg.auto_connect = el('autoLocalChk').checked;
       await invoke('save_config', { cfg });
-    };
+    }
 
-    async function boot() {
+    async function refreshEnv() {
       if (!invoke) return;
-      cfg = await invoke('load_config');
-      autoConnectChk.checked = Boolean(cfg.auto_connect);
-      urlInput.value = cfg.active_server_url || cfg.servers[0]?.url || 'http://192.168.88.18:18091';
-      renderList();
+      const info = await invoke('check_local_environment');
+      renderEnv(info);
+      return info;
+    }
 
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('manual') !== '1' && cfg.auto_connect && cfg.active_server_url) {
-        const saved = cfg.servers.find((s) => s.url === cfg.active_server_url);
-        const res = await doProbe(cfg.active_server_url, saved?.admin_token || '');
-        if (res && res.reachable) {
-          await invoke('connect_server', { url: cfg.active_server_url, adminToken: saved?.admin_token || '' });
+    async function doInstallCli(reinstall = false) {
+      if (!invoke || busy) return;
+      busy = true;
+      el('btnInstallCli').disabled = true;
+      el('btnReinstallCli').disabled = true;
+      el('btnStartLocal').disabled = true;
+      el('installLog').textContent = '';
+      setStep(1);
+      setBanner('localStatus', 'info', '正在外部下载并安装 Google Colab CLI，请稍候...');
+      try {
+        await persistLocalOpts();
+        const res = await invoke('install_colab_cli', {
+          proxyUrl: el('proxyInput').value.trim(),
+          pypiIndex: el('mirrorSelect').value,
+          reinstall,
+        });
+        for (let i = 1; i <= 4; i++) el('st' + i).className = 'step done';
+        setBanner('localStatus', 'ok', `✅ ${res.message}（${res.version}），现在可以启动本地控制台！`);
+        await refreshEnv();
+      } catch (e) {
+        setBanner('localStatus', 'err', `❌ 安装失败：${e}`);
+      } finally {
+        busy = false;
+        el('btnInstallCli').disabled = false;
+        el('btnReinstallCli').disabled = false;
+        if (envInfo) el('btnStartLocal').disabled = !envInfo.sidecar_found;
+      }
+    }
+
+    async function doStartLocal() {
+      if (!invoke || busy) return;
+      busy = true;
+      el('btnStartLocal').disabled = true;
+      setBanner('localStatus', 'info', '正在启动内置本地控制面引擎（127.0.0.1:18091 / 18092）...');
+      try {
+        await persistLocalOpts();
+        await invoke('start_local_backend', { navigate: true });
+      } catch (e) {
+        setBanner('localStatus', 'err', `❌ 启动失败：${e}`);
+        busy = false;
+        el('btnStartLocal').disabled = false;
+      }
+    }
+
+    async function doProbeRemote() {
+      if (!invoke) return;
+      const url = el('remoteUrl').value.trim();
+      const token = el('remoteToken').value.trim();
+      setBanner('remoteStatus', 'info', '正在探测远程服务器连通性与 CU 余额...');
+      const res = await invoke('probe_server', { url, adminToken: token });
+      if (res.reachable) {
+        const cu = res.cu_balance != null ? ` · 余额 ${res.cu_balance.toFixed(1)} CU` : '';
+        setBanner('remoteStatus', 'ok', `✅ 连接正常 (${res.latency_ms}ms) · 账号 ${res.authenticated_accounts}/${res.total_accounts} · 模型 ${res.running_models}/${res.total_models}${cu}`);
+      } else {
+        setBanner('remoteStatus', 'err', `❌ ${res.error}`);
+      }
+    }
+
+    async function doConnectRemote() {
+      if (!invoke) return;
+      const url = el('remoteUrl').value.trim();
+      const token = el('remoteToken').value.trim();
+      setBanner('remoteStatus', 'info', '正在连接远程服务器...');
+      try {
+        await invoke('connect_server', { url, adminToken: token });
+      } catch (e) {
+        setBanner('remoteStatus', 'err', `❌ ${e}`);
+      }
+    }
+
+    el('tabLocal').onclick = () => setTab('local');
+    el('tabRemote').onclick = () => setTab('remote');
+    el('btnInstallCli').onclick = () => doInstallCli(false);
+    el('btnReinstallCli').onclick = () => doInstallCli(true);
+    el('btnUninstallCli').onclick = async () => {
+      if (!invoke || busy) return;
+      await invoke('uninstall_colab_cli');
+      setBanner('localStatus', 'info', '已卸载本地隔离目录中的 Google Colab CLI。');
+      await refreshEnv();
+    };
+    el('btnStartLocal').onclick = doStartLocal;
+    el('btnRecheck').onclick = refreshEnv;
+    el('btnProbe').onclick = doProbeRemote;
+    el('btnConnect').onclick = doConnectRemote;
+
+    async function init() {
+      if (!invoke) return;
+      if (tauriEvent) {
+        await tauriEvent.listen('setup-log', (ev) => appendLog(String(ev.payload || '')));
+        await tauriEvent.listen('setup-step', (ev) => {
+          if (ev.payload?.step) setStep(Number(ev.payload.step));
+        });
+      }
+
+      cfg = await invoke('load_config');
+      el('proxyInput').value = cfg.proxy_url || '';
+      el('mirrorSelect').value = cfg.pypi_index || '';
+      el('lanChk').checked = !!cfg.lan_access;
+      el('autoLocalChk').checked = cfg.auto_connect !== false;
+      el('remoteUrl').value = cfg.active_server_url || cfg.servers?.[0]?.url || 'http://192.168.88.18:18091';
+      renderBookmarks();
+
+      const info = await refreshEnv();
+      setTab(cfg.mode === 'remote' ? 'remote' : 'local');
+
+      // Auto-launch if configured, not manually opened, and ready
+      if (!isManual && cfg.auto_connect !== false) {
+        if (cfg.mode !== 'remote' && info.sidecar_found && info.colab_cli_installed) {
+          await doStartLocal();
+        } else if (cfg.mode === 'remote' && cfg.active_server_url) {
+          const probe = await invoke('probe_server', { url: cfg.active_server_url, adminToken: '' });
+          if (probe.reachable) {
+            await invoke('connect_server', { url: cfg.active_server_url, adminToken: '' });
+          }
         }
       }
     }
 
-    boot();
+    init();
   </script>
 </body>
 </html>

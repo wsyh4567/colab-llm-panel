@@ -69,8 +69,8 @@
       <p>Runs two strictly isolated FastAPI apps in one container: <code>:18091</code> for the Admin Console and <code>:18092</code> strictly for OpenAI-compatible <code>/v1/*</code> endpoints (including <code>/v1/responses</code> for Codex), backed by full API key CRUD &amp; model scoping.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🖥️ Rust + Tauri 2 Cross-Platform Desktop</h3>
-      <p>Ultra-lightweight (~<strong>2 MB</strong>) native desktop shell featuring system tray controls, multi-server bookmarks, native CU probing, and standalone chat windows — auto-built for <strong>Windows, macOS, and Linux (x86_64 &amp; ARM64)</strong>.</p>
+      <h3>🖥️ Standalone Desktop App (No Docker / No WSL)</h3>
+      <p>Built with <strong>Rust + Tauri 2</strong> and bundles the compiled standalone control-plane binary (<code>colab-llm-server</code>) out of the box. Google's <code>google-colab-cli</code> is never bundled — installed externally on first run via a guided wizard with proxy/mirror support (auto-bootstraps <code>uv</code> if Python is absent), plus optional remote Docker connection mode.</p>
     </td>
   </tr>
 </table>
@@ -107,16 +107,20 @@ docker compose up -d --build
 
 ---
 
-## 🖥️ Desktop Client (6-Platform Releases)
+## 🖥️ Standalone Desktop App (No Docker · No WSL · 6-Platform Releases)
 
-Download pre-built native installers (~**1.6 – 2.4 MB**) from **[GitHub Releases](https://github.com/wsyh4567/colab-llm-panel/releases/latest)** and connect directly to your Docker server URL (e.g., `http://192.168.88.18:18091`):
+Download standalone installers from **[GitHub Releases](https://github.com/wsyh4567/colab-llm-panel/releases/latest)** — **no Docker, no WSL, and no pre-installed Python required**:
 
-| Platform | Architecture | Installer | Portable |
+- **Bundled Control Plane**: Ships with the compiled `colab-llm-server` sidecar binary + Vue 3 SPA, running locally on `127.0.0.1:18091` / `18092`.
+- **External On-Demand Google Colab CLI**: Respects Google's licensing by never bundling `google-colab-cli`; an interactive first-run setup wizard downloads it into an isolated app directory (with HTTP proxy & mirror support, auto-fetching `uv` if Python is missing).
+- **Optional Remote Server Mode**: Switch seamlessly from the system tray to connect to a remote Docker instance (NAS / PVE / VPS) anytime.
+
+| Platform | Architecture | Installer | Portable (App + Sidecar) |
 | :--- | :--- | :--- | :--- |
 | **Windows** | `x86_64` | `.exe` (NSIS) / `.msi` | `windows-x64-portable.zip` |
 | **Windows** | `ARM64` | `.exe` (NSIS) | `windows-arm64-portable.zip` |
-| **macOS** | `Apple Silicon (ARM64)` | `aarch64.dmg` | — |
-| **macOS** | `Intel (x86_64)` | `x64.dmg` | — |
+| **macOS** | `Apple Silicon (ARM64)` | `aarch64.dmg` | `macos-arm64.app.tar.gz` |
+| **macOS** | `Intel (x86_64)` | `x64.dmg` | `macos-x64.app.tar.gz` |
 | **Linux** | `x86_64` | `.deb` / `.AppImage` | `linux-x64-portable.tar.gz` |
 | **Linux** | `ARM64` | `.deb` | `linux-arm64-portable.tar.gz` |
 

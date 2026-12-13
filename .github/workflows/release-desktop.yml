@@ -1,4 +1,4 @@
-name: Build & Release Desktop (Win/Linux/Mac x64 & ARM64)
+name: Build & Release Standalone Desktop (Win/Linux/Mac x64 & ARM64)
 
 on:
   push:
@@ -7,16 +7,44 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v2.1.0)'
+        description: 'Release tag name (e.g. v2.2.0)'
         required: true
-        default: 'v2.1.0'
+        default: 'v2.2.0'
 
 permissions:
   contents: write
 
 jobs:
+  build-frontend:
+    name: Build Vue 3 Frontend Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package.json
+
+      - name: Install & Build Frontend
+        working-directory: frontend
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Upload Frontend Dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
   build-desktop:
     name: Build ${{ matrix.label }}
+    needs: build-frontend
     strategy:
       fail-fast: false
       matrix:
@@ -24,31 +52,37 @@ jobs:
           - label: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            py_arch: x64
             bundles: nsis,msi
             ext: windows-x64
           - label: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            py_arch: arm64
             bundles: nsis
             ext: windows-arm64
           - label: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            py_arch: x64
             bundles: deb,appimage
             ext: linux-x64
           - label: linux-arm64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            py_arch: arm64
             bundles: deb
             ext: linux-arm64
           - label: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
+            py_arch: arm64
             bundles: dmg
             ext: macos-arm64
           - label: macos-x86_64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
+            py_arch: x64
             bundles: dmg
             ext: macos-x64
 
@@ -57,6 +91,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download Built Frontend Dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
 
       - name: Install Linux WebKitGTK / Tray dependencies
         if: runner.os == 'Linux'
@@ -69,6 +109,20 @@ jobs:
             libssl-dev \
             patchelf \
             file
+
+      - name: Setup Python for Standalone Sidecar Build
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.py_arch }}
+
+      - name: Build Standalone Control-Plane Sidecar (No Google CLI Bundled)
+        shell: bash
+        run: |
+          python -c "import platform, sys; print('Python:', sys.version, 'Arch:', platform.machine())"
+          python -m pip install --upgrade pip
+          python -m pip install "fastapi>=0.115.0" "uvicorn>=0.32.0" "httpx>=0.28.0" "pydantic>=2.9.0" "tzdata>=2024.1" "pyinstaller>=6.10.0"
+          python scripts/build_sidecar.py --target ${{ matrix.target }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -85,9 +139,10 @@ jobs:
         with:
           tool: tauri-cli@2
 
-      - name: Build Tauri desktop bundles
+      - name: Build Standalone Tauri Desktop Bundles
         working-directory: desktop/src-tauri
         env:
+          CI: 'true'
           NO_STRIP: 'true'
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
@@ -107,9 +162,13 @@ jobs:
             cp "$f" "dist-release/${base}"
           done
 
-          # Also package standalone portable archive
+          # Standalone portable archive (includes BOTH desktop app and sidecar binary)
           if [ "${{ runner.os }}" = "Linux" ]; then
-            tar -czf "dist-release/colab-llm-panel-${{ matrix.ext }}-portable.tar.gz" -C "${TARGET_DIR}" colab-llm-desktop
+            mkdir -p portable-stage
+            cp "${TARGET_DIR}/colab-llm-desktop" portable-stage/
+            cp "desktop/src-tauri/binaries/colab-llm-server-${{ matrix.target }}" portable-stage/colab-llm-server
+            chmod +x portable-stage/colab-llm-desktop portable-stage/colab-llm-server
+            tar -czf "dist-release/colab-llm-panel-${{ matrix.ext }}-portable.tar.gz" -C portable-stage .
           elif [ "${{ runner.os }}" = "macOS" ] && [ -d "${BUNDLE_DIR}/macos/Colab LLM Panel.app" ]; then
             tar -czf "dist-release/colab-llm-panel-${{ matrix.ext }}.app.tar.gz" -C "${BUNDLE_DIR}/macos" "Colab LLM Panel.app"
           fi
@@ -130,9 +189,14 @@ jobs:
             }
           }
 
+          $stage = "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
           $exePath = Join-Path $targetDir "colab-llm-desktop.exe"
-          if (Test-Path $exePath) {
-            Compress-Archive -Path $exePath -DestinationPath "dist-release\colab-llm-panel-${{ matrix.ext }}-portable.zip" -Force
+          $sidecarPath = "desktop\src-tauri\binaries\colab-llm-server-${{ matrix.target }}.exe"
+          if ((Test-Path $exePath) -and (Test-Path $sidecarPath)) {
+            Copy-Item $exePath -Destination (Join-Path $stage "colab-llm-desktop.exe")
+            Copy-Item $sidecarPath -Destination (Join-Path $stage "colab-llm-server.exe")
+            Compress-Archive -Path "$stage\*" -DestinationPath "dist-release\colab-llm-panel-${{ matrix.ext }}-portable.zip" -Force
           }
 
           Get-ChildItem dist-release

@@ -22,10 +22,10 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.controller import PROJECT_ROOT, controller
+from backend.controller import RESOURCE_ROOT, controller
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
-FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+FRONTEND_DIST = RESOURCE_ROOT / "frontend" / "dist"
 
 admin_app = FastAPI(title="Colab LLM Admin Console")
 

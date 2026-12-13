@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import time
 from collections import deque
@@ -34,12 +35,18 @@ _KEYRING_SECTION = "google_2Dcolab_2Dcli"
 _KEYRING_KEY = "oauth_5ftoken"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
+RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", str(PROJECT_ROOT)))
+REMOTE_SCRIPT = RESOURCE_ROOT / "remote" / "deploy_model.py"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
 STATE_FILE = DATA_DIR / "panel_state.json"
 METRICS_FILE = DATA_DIR / "usage_metrics.jsonl"
 BIN_CACHE_DIR = DATA_DIR / "bin_cache"
 ACCOUNTS_DIR = DATA_DIR / "accounts"
+_SUBPROC_KWARGS: dict[str, Any] = (
+    {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    if os.name == "nt"
+    else {}
+)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 INTERNAL_TUNNEL_PORT = int(os.environ.get("INTERNAL_TUNNEL_PORT", "18089"))
@@ -1712,10 +1719,20 @@ class ColabServiceController:
     # Colab CLI / Environment Helpers
     # ------------------------------------------------------------------
     def _colab_bin(self) -> str:
+        env_bin = os.environ.get("COLAB_BIN", "").strip()
+        if env_bin and Path(env_bin).exists():
+            return env_bin
+        managed_candidates = [
+            DATA_DIR.parent / "colab-cli-env" / ("Scripts" if os.name == "nt" else "bin") / ("colab.exe" if os.name == "nt" else "colab"),
+            DATA_DIR / "colab-cli-env" / ("Scripts" if os.name == "nt" else "bin") / ("colab.exe" if os.name == "nt" else "colab"),
+        ]
+        for cand in managed_candidates:
+            if cand.exists():
+                return str(cand)
         found = shutil.which("colab")
         if found:
             return found
-        fallback = Path.home() / ".local" / "bin" / "colab"
+        fallback = Path.home() / ".local" / "bin" / ("colab.exe" if os.name == "nt" else "colab")
         if fallback.exists():
             return str(fallback)
         return "colab"
@@ -1738,13 +1755,27 @@ class ColabServiceController:
         env = os.environ.copy()
         base_local_bin = str(Path.home() / ".local" / "bin")
         acc_local_bin = str(acc_home / ".local" / "bin")
-        env["PATH"] = f"{acc_local_bin}{os.pathsep}{base_local_bin}{os.pathsep}{env.get('PATH', '')}"
+        extra_paths = [acc_local_bin, base_local_bin]
+        colab_path = Path(self._colab_bin())
+        if colab_path.exists():
+            extra_paths.insert(0, str(colab_path.parent))
+        env["PATH"] = f"{os.pathsep.join(extra_paths)}{os.pathsep}{env.get('PATH', '')}"
         env["HOME"] = str(acc_home)
+        if os.name == "nt":
+            env["USERPROFILE"] = str(acc_home)
+            env["APPDATA"] = str(cfg_dir)
+            env["LOCALAPPDATA"] = str(data_dir)
         env["XDG_CONFIG_HOME"] = str(cfg_dir)
         env["XDG_DATA_HOME"] = str(data_dir)
         env["XDG_CACHE_HOME"] = str(cache_dir)
         env["PYTHONUNBUFFERED"] = "1"
         env.setdefault("PYTHON_KEYRING_BACKEND", "keyrings.alt.file.PlaintextKeyring")
+        proxy = env.get("COLAB_HTTP_PROXY", "").strip()
+        if proxy:
+            env.setdefault("HTTP_PROXY", proxy)
+            env.setdefault("HTTPS_PROXY", proxy)
+            env.setdefault("http_proxy", proxy)
+            env.setdefault("https_proxy", proxy)
         return env
 
     def _base_env(self) -> dict[str, str]:
@@ -1769,6 +1800,7 @@ class ColabServiceController:
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    **_SUBPROC_KWARGS,
                 )
                 self.emit_log(f"Generated SSH keypair for account '{acc.name}': {key_path}")
         return key_path
@@ -1941,7 +1973,17 @@ class ColabServiceController:
     # Fast Direct HTTP Colab Token / Quota / Sessions Helpers
     # ------------------------------------------------------------------
     def _keyring_file(self, acc: ColabAccount) -> Path:
-        return self._account_home(acc) / ".local" / "share" / "python_keyring" / "keyring_pass.cfg"
+        home = self._account_home(acc)
+        candidates = [
+            home / ".local" / "share" / "python_keyring" / "keyring_pass.cfg",
+            home / ".local" / "share" / "Python Keyring" / "keyring_pass.cfg",
+            home / ".config" / "Python Keyring" / "keyring_pass.cfg",
+            home / "Library" / "Application Support" / "Python Keyring" / "keyring_pass.cfg",
+        ]
+        for cand in candidates:
+            if cand.exists():
+                return cand
+        return candidates[0]
 
     def _legacy_token_file(self, acc: ColabAccount) -> Path:
         return self._account_home(acc) / ".config" / "colab-cli" / "token.json"
@@ -3326,7 +3368,9 @@ class ColabServiceController:
             key_path = self._ensure_ssh_key(acc)
             session = inst.config.session
             local_port = inst.tunnel_port
-            proxy_cmd = f"{colab} ssh --proxy-mode --force -s {session}"
+            colab_exec = Path(colab).as_posix() if os.name == "nt" else colab
+            proxy_cmd = f'"{colab_exec}" ssh --proxy-mode --force -s {session}'
+            null_dev = "NUL" if os.name == "nt" else "/dev/null"
             mux_opts: list[str] = []
             if ctrl_sock is not None:
                 ctrl_sock.unlink(missing_ok=True)
@@ -3343,7 +3387,7 @@ class ColabServiceController:
                 "-o", f"ProxyCommand={proxy_cmd}",
                 *mux_opts,
                 "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", f"UserKnownHostsFile={null_dev}",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "ServerAliveInterval=30",
                 "-o", "ServerAliveCountMax=3",

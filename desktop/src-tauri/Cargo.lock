@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "colab-llm-desktop"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "reqwest 0.12.28",
  "serde",

@@ -69,8 +69,8 @@
       <p>单容器内运行两套物理隔离的 FastAPI 服务：<code>:18091</code> 仅提供管理台，<code>:18092</code> 仅暴露标准 <code>/v1/*</code> OpenAI 接口（兼容 <code>/v1/chat/completions</code> 与 <code>/v1/responses</code> / Codex）。支持多 API Key 增删改、模型范围授权与调用统计。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🖥️ Rust + Tauri 2 六平台原生壳</h3>
-      <p>仅 <strong>~2 MB</strong> 的轻量级原生桌面客户端，支持系统托盘常驻、多服务器书签切换、原生 CU 余额探测与独立对话窗口。GitHub Actions 自动构建 <strong>Windows / macOS / Linux（x86_64 &amp; ARM64）</strong> 全架构安装包。</p>
+      <h3>🖥️ 开箱即用独立桌面版（免 Docker / 免 WSL）</h3>
+      <p>基于 <strong>Rust + Tauri 2</strong>，内置独立编译的双端口控制面二进制（<code>colab-llm-server</code>），双击即跑无需 Docker 或 WSL；Google 官方 <code>google-colab-cli</code> 不内置封装，首次运行通过图形化向导从 PyPI 外部隔离下载（支持代理与镜像加速，同时可选连接远程 Docker 节点）。</p>
     </td>
   </tr>
 </table>
@@ -116,20 +116,24 @@ docker compose up -d --build
 
 ---
 
-## 🖥️ 桌面客户端下载（六平台自动构建）
+## 🖥️ 独立桌面版下载（免 Docker · 免 WSL · 六平台自动构建）
 
-前往 **[GitHub Releases 最新版本](https://github.com/wsyh4567/colab-llm-panel/releases/latest)** 下载对应架构的轻量桌面壳（安装包仅 **1.6 – 2.4 MB**），打开后填入你的 Docker 面板地址（例如 `http://192.168.88.18:18091`）即可直连：
+前往 **[GitHub Releases 最新版本](https://github.com/wsyh4567/colab-llm-panel/releases/latest)** 下载对应架构的独立安装包，**无需安装 Docker、无需配置 WSL、也无需预装 Python**：
 
-| 操作系统 | CPU 架构 | 安装包格式 | 便携版 |
+1. **内置控制面引擎**：安装包内直接封装了编译好的 `colab-llm-server` 独立二进制 + 新版控制台前端，启动后自动在 `127.0.0.1:18091` / `18092` 运行；
+2. **外部按需下载 Google Colab CLI**：遵循 Google 许可协议，安装包**不封装** Google 依赖；首次打开桌面版会展示透明的图形化引导，支持填写 HTTP 代理 / 国内 PyPI 镜像，一键下载 `google-colab-cli` 到应用独立隔离目录（无系统 Python 时自动拉取轻量 `uv` 运行时）；
+3. **双模式切换**：默认「本机独立运行」，同时支持随时在托盘切换到「连接远程 Docker 服务器」（例如局域网 NAS / PVE 节点）。
+
+| 操作系统 | CPU 架构 | 安装包格式 | 便携版（含完整内置引擎） |
 | :--- | :--- | :--- | :--- |
 | **Windows** | `x86_64` | `.exe` (NSIS) / `.msi` | `windows-x64-portable.zip` |
 | **Windows** | `ARM64` | `.exe` (NSIS) | `windows-arm64-portable.zip` |
-| **macOS** | `Apple Silicon (ARM64)` | `aarch64.dmg` | — |
-| **macOS** | `Intel (x86_64)` | `x64.dmg` | — |
+| **macOS** | `Apple Silicon (ARM64)` | `aarch64.dmg` | `macos-arm64.app.tar.gz` |
+| **macOS** | `Intel (x86_64)` | `x64.dmg` | `macos-x64.app.tar.gz` |
 | **Linux** | `x86_64` | `.deb` / `.AppImage` | `linux-x64-portable.tar.gz` |
 | **Linux** | `ARM64` | `.deb` | `linux-arm64-portable.tar.gz` |
 
-> 所有构建产物均由 [.github/workflows/release-desktop.yml](./.github/workflows/release-desktop.yml) 自动编译并附带 `SHA256SUMS.txt` 校验文件。
+> 所有构建产物均由 [.github/workflows/release-desktop.yml](./.github/workflows/release-desktop.yml) 在 6 个原生平台自动编译并附带 `SHA256SUMS.txt` 校验文件。
 
 ---
 

@@ -21,6 +21,11 @@ from backend.gateway_api import gateway_app
 
 
 async def serve_both() -> None:
+    proxy = os.environ.get("COLAB_HTTP_PROXY", "").strip()
+    if proxy:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            os.environ.setdefault(k, proxy)
+
     admin_host = os.environ.get("ADMIN_HOST", "0.0.0.0")
     admin_port = int(os.environ.get("ADMIN_PORT", "8091"))
     api_host = os.environ.get("API_HOST", "0.0.0.0")
