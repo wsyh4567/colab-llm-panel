@@ -7,6 +7,8 @@ import {
   CreateOutline,
   EyeOffOutline,
   EyeOutline,
+  KeyOutline,
+  PulseOutline,
   RefreshOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
@@ -290,8 +292,8 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
     key: 'usage',
     width: 170,
     render: (row) =>
-      h('div', { style: 'font-size: 12px' }, [
-        h('div', {}, `${row.request_count || 0} req`),
+      h('div', { style: 'font-size: 12px', class: 'tabular' }, [
+        h('div', {}, t('common.calls', { n: row.request_count || 0 })),
         h('div', { style: 'opacity: 0.6' }, row.last_used_at || '--'),
       ]),
   },
@@ -327,31 +329,48 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
 <template>
   <n-space vertical :size="16">
     <!-- Auth Switch & KPIs -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="14" :y-gap="14">
+    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="16" :y-gap="16">
       <n-grid-item :span="2">
-        <n-card size="small" style="height: 100%">
-          <n-space align="center" justify="space-between">
+        <div class="dash-kpi">
+          <n-space align="center" justify="space-between" style="height: 100%">
             <div>
-              <div style="font-weight: 700; font-size: 14.5px; margin-bottom: 4px">{{ t('keys.authSwitch') }}</div>
-              <n-text depth="3" style="font-size: 12px">
+              <div style="font-weight: 700; font-size: 14.5px; margin-bottom: 6px">{{ t('keys.authSwitch') }}</div>
+              <n-text depth="3" style="font-size: 12.5px">
                 {{ requireApiKey ? t('keys.authOnDesc') : t('keys.authOffDesc') }}
               </n-text>
             </div>
             <n-switch :value="requireApiKey" :loading="saving" @update:value="handleToggleAuth" />
           </n-space>
-        </n-card>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('keys.activeKeys')" :value="`${enabledKeys.length} / ${apiKeys.length}`" />
-        </n-card>
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('keys.activeKeys') }}</span>
+            <div class="dash-kpi-icon blue">
+              <n-icon :size="18"><KeyOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">{{ enabledKeys.length }} / {{ apiKeys.length }}</div>
+          <div class="dash-kpi-sub">{{ t('keys.totalKeys') }}：{{ apiKeys.length }}</div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('keys.totalCalls')" :value="totalKeyCalls" />
-        </n-card>
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('keys.totalCalls') }}</span>
+            <div class="dash-kpi-icon violet">
+              <n-icon :size="18"><PulseOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ totalKeyCalls }}</span>
+            <span class="dash-kpi-unit">{{ locale === 'zh' ? '次' : 'calls' }}</span>
+          </div>
+          <div class="dash-kpi-sub">{{ requireApiKey ? t('common.enabled') : t('common.disabled') }}</div>
+        </div>
       </n-grid-item>
     </n-grid>
 

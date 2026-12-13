@@ -4,12 +4,15 @@ import { useDialog, useMessage } from 'naive-ui'
 import {
   AddOutline,
   CreateOutline,
+  FlashOutline,
   HardwareChipOutline,
   LogInOutline,
   LogOutOutline,
+  PeopleOutline,
   RefreshOutline,
   StarOutline,
   TrashOutline,
+  WalletOutline,
   WarningOutline,
 } from '@vicons/ionicons5'
 import { api, type ColabAccount } from '../api'
@@ -294,49 +297,67 @@ function effectiveOauthUrl(acc: ColabAccount): string {
 <template>
   <n-space vertical :size="16" v-if="state">
     <!-- KPI Summary Across All Accounts -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="14" :y-gap="14">
+    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="16" :y-gap="16">
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('accounts.kpiLoggedIn')">
-            <template #default>
-              <span style="font-weight: 700">{{ authenticatedAccounts.length }} / {{ accounts.length }}</span>
-            </template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('accounts.kpiLoggedIn') }}</span>
+            <div class="dash-kpi-icon blue">
+              <n-icon :size="18"><PeopleOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">{{ authenticatedAccounts.length }} / {{ accounts.length }}</div>
+          <div class="dash-kpi-sub">
             {{ t('accounts.kpiLoggedInSub', { auth: authenticatedAccounts.length, total: accounts.length }) }}
-          </n-text>
-        </n-card>
+          </div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('accounts.kpiTotalBalance')" :value="totalBalance ?? '--'">
-            <template #suffix v-if="totalBalance !== null">CU</template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('accounts.kpiTotalBalanceSub') }}
-          </n-text>
-        </n-card>
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('accounts.kpiTotalBalance') }}</span>
+            <div class="dash-kpi-icon emerald">
+              <n-icon :size="18"><WalletOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ totalBalance !== null ? totalBalance.toFixed(2) : '--' }}</span>
+            <span v-if="totalBalance !== null" class="dash-kpi-unit">CU</span>
+          </div>
+          <div class="dash-kpi-sub">{{ t('accounts.kpiTotalBalanceSub') }}</div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('accounts.kpiTotalRate')" :value="totalRate.toFixed(2)">
-            <template #suffix>CU/hr</template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('overview.kpiEstDays', { days: estDaysFor(totalBalance, totalRate) }) }}
-          </n-text>
-        </n-card>
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('accounts.kpiTotalRate') }}</span>
+            <div class="dash-kpi-icon amber">
+              <n-icon :size="18"><FlashOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ totalRate.toFixed(2) }}</span>
+            <span class="dash-kpi-unit">{{ t('common.cuPerHr') }}</span>
+          </div>
+          <div class="dash-kpi-sub">
+            {{ locale === 'zh' ? `按每天 8h 预计可用 ${estDaysFor(totalBalance, totalRate)}` : `Est. at 8h/d: ${estDaysFor(totalBalance, totalRate)}` }}
+          </div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('accounts.kpiActiveVms')" :value="totalActiveVms" />
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('accounts.kpiActiveVmsSub') }}
-          </n-text>
-        </n-card>
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('accounts.kpiActiveVms') }}</span>
+            <div class="dash-kpi-icon violet">
+              <n-icon :size="18"><HardwareChipOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">{{ totalActiveVms }}</div>
+          <div class="dash-kpi-sub">{{ t('accounts.kpiActiveVmsSub') }}</div>
+        </div>
       </n-grid-item>
     </n-grid>
 
@@ -391,8 +412,12 @@ function effectiveOauthUrl(acc: ColabAccount): string {
                 </div>
                 <div class="acc-metric">
                   <div class="acc-metric-label">{{ t('accounts.rate') }}</div>
-                  <div class="acc-metric-val">
-                    {{ acc.runtime.cu_rate !== null && acc.runtime.cu_rate !== undefined ? `${acc.runtime.cu_rate.toFixed(2)}/hr` : '--' }}
+                  <div class="acc-metric-val tabular">
+                    {{
+                      acc.runtime.cu_rate !== null && acc.runtime.cu_rate !== undefined
+                        ? `${acc.runtime.cu_rate.toFixed(2)} ${t('common.cuPerHr')}`
+                        : '--'
+                    }}
                   </div>
                 </div>
                 <div class="acc-metric">
@@ -410,7 +435,7 @@ function effectiveOauthUrl(acc: ColabAccount): string {
                 <div class="acc-section-label">
                   {{ t('accounts.eligibleGpus') }}
                   <span v-if="acc.runtime.cu_balance !== null" style="opacity: 0.65">
-                    · 8h/d ≈ {{ estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate) }}
+                    · {{ locale === 'zh' ? `每天 8h 约可用 ${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)}` : `~${estDaysFor(acc.runtime.cu_balance, acc.runtime.cu_rate)} at 8h/d` }}
                   </span>
                 </div>
                 <n-space :size="6" wrap>

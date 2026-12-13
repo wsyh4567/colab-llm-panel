@@ -306,8 +306,8 @@ const thinkingOptions = computed(() =>
 )
 
 const inspectColumns = computed<DataTableColumns<{ path: string; size_gb: number }>>(() => [
-  { title: 'GGUF Path', key: 'path', ellipsis: { tooltip: true } },
-  { title: 'Size (GB)', key: 'size_gb', width: 110, sorter: (a, b) => a.size_gb - b.size_gb },
+  { title: locale.value === 'zh' ? 'GGUF 文件路径' : 'GGUF Path', key: 'path', ellipsis: { tooltip: true } },
+  { title: locale.value === 'zh' ? '大小 (GB)' : 'Size (GB)', key: 'size_gb', width: 110, sorter: (a, b) => a.size_gb - b.size_gb },
   {
     title: locale.value === 'zh' ? '选用' : 'Use',
     key: 'pick',
@@ -586,7 +586,10 @@ function confirmDeleteInstance() {
                 {{ t('deploy.gpuAvailable') }}
               </n-tag>
             </div>
-            <div class="gpu-tile-sub">~{{ preset.est_cu_hr }} CU/hr · 8h ≈ {{ (preset.est_cu_hr * 8).toFixed(0) }} CU</div>
+            <div class="gpu-tile-sub tabular">
+              ~{{ preset.est_cu_hr }} {{ t('common.cuPerHr') }} ·
+              {{ locale === 'zh' ? `8小时约 ${ (preset.est_cu_hr * 8).toFixed(0) } CU` : `8h ≈ ${ (preset.est_cu_hr * 8).toFixed(0) } CU` }}
+            </div>
             <div class="gpu-tile-sub">{{ preset.recommended_quant }}</div>
             <div class="gpu-tile-note">{{ isGpuAvailable(String(key)) ? preset.note : gpuReason(String(key)) }}</div>
           </div>

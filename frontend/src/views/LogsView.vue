@@ -22,10 +22,17 @@ const telemetry = ref<RemoteTelemetry | null>(null)
 
 const levelOptions = computed(() => [
   { label: t('logs.levelAll'), value: 'all' },
-  { label: 'Info', value: 'info' },
-  { label: 'Warn', value: 'warn' },
-  { label: 'Error', value: 'error' },
+  { label: t('logs.levelInfo'), value: 'info' },
+  { label: t('logs.levelWarn'), value: 'warn' },
+  { label: t('logs.levelError'), value: 'error' },
 ])
+
+function levelLabel(lvl: string): string {
+  if (lvl === 'info') return t('logs.levelInfo')
+  if (lvl === 'warn') return t('logs.levelWarn')
+  if (lvl === 'error') return t('logs.levelError')
+  return lvl
+}
 
 const instanceFilterOptions = computed(() => [
   { label: t('logs.allInstances'), value: 'all' },
@@ -159,7 +166,7 @@ watch(
             :class="`lv-${entry.level}`"
           >
             <span class="log-ts">{{ entry.ts }}</span>
-            <span class="log-badge">[{{ entry.level }}]</span>
+            <span class="log-badge">[{{ levelLabel(entry.level) }}]</span>
             <span v-if="entry.instance_id" class="log-inst">[{{ instanceNameMap[entry.instance_id] || entry.instance_id }}]</span>
             <span class="log-msg">{{ entry.displayMsg }}</span>
           </div>
@@ -197,18 +204,18 @@ watch(
           <n-space v-else vertical :size="14">
             <n-grid cols="1 s:3" responsive="screen" :x-gap="14" :y-gap="12">
               <n-grid-item>
-                <n-statistic label="GPU" :value="telemetry.gpu?.name || '--'" />
+                <n-statistic :label="t('logs.statGpu')" :value="telemetry.gpu?.name || '--'" />
               </n-grid-item>
               <n-grid-item>
                 <n-statistic
-                  label="VRAM"
+                  :label="t('logs.statVram')"
                   :value="`${telemetry.gpu?.vram_used_mb || 0} / ${telemetry.gpu?.vram_total_mb || 0} MiB`"
                 />
                 <n-progress type="line" :percentage="vramPercent" :indicator-placement="'inside'" style="margin-top: 6px" />
               </n-grid-item>
               <n-grid-item>
                 <n-statistic
-                  label="Util / Temp"
+                  :label="t('logs.statUtilTemp')"
                   :value="`${telemetry.gpu?.util_pct ?? '--'}% / ${telemetry.gpu?.temp_c ?? '--'}°C`"
                 />
                 <n-text depth="3" style="font-size: 12px">{{ telemetry.fetched_at }}</n-text>
@@ -216,10 +223,10 @@ watch(
             </n-grid>
 
             <n-descriptions bordered :column="1" label-placement="left" size="small">
-              <n-descriptions-item label="/content Disk">
+              <n-descriptions-item :label="t('logs.diskLabel')">
                 <span class="mono">{{ telemetry.disk || '--' }}</span>
               </n-descriptions-item>
-              <n-descriptions-item label="Cached GGUF">
+              <n-descriptions-item :label="t('logs.cachedLabel')">
                 <div v-if="telemetry.cached_models?.length" class="mono" style="white-space: pre-wrap; font-size: 12px">
                   {{ telemetry.cached_models.join('\n') }}
                 </div>

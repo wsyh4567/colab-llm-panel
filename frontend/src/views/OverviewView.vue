@@ -1,23 +1,36 @@
 <script setup lang="ts">
 import { computed, h, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { NTag, useDialog, useMessage, type DataTableColumns } from 'naive-ui'
+import {
+  NButton,
+  NDropdown,
+  NIcon,
+  NSpace,
+  NTag,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+  type DropdownOption,
+} from 'naive-ui'
 import {
   AddOutline,
   ChatbubblesOutline,
   CodeSlashOutline,
   CopyOutline,
+  EllipsisHorizontalOutline,
+  FlashOutline,
+  HardwareChipOutline,
   KeyOutline,
   LinkOutline,
-  LogInOutline,
-  LogOutOutline,
   PauseOutline,
   PeopleOutline,
   PlayOutline,
   PowerOutline,
+  PulseOutline,
   RocketOutline,
   SettingsOutline,
   TimeOutline,
+  WalletOutline,
   WarningOutline,
 } from '@vicons/ionicons5'
 import { api, type ModelInstance, type SessionDetail } from '../api'
@@ -33,7 +46,6 @@ import {
   gpuPresets,
   instances,
   isInstanceBusy,
-  oauthUrl,
   phaseMetaFor,
   requireApiKey,
   runningInstances,
@@ -46,14 +58,20 @@ const router = useRouter()
 const message = useMessage()
 const dialog = useDialog()
 
-const oauthCode = ref('')
-const oauthLoading = ref(false)
 const actionBusyId = ref<string | null>(null)
 const showSnippetModal = ref(false)
 const snippetModelAlias = ref<string>('')
 const snippetApiKey = ref<string>('')
 
 const enabledKeys = computed(() => apiKeys.value.filter((k) => k.enabled))
+const scheduledCount = computed(() => instances.value.filter((i) => i.config.schedule_enabled).length)
+
+const totalBalanceNum = computed(() => {
+  const bals = authenticatedAccounts.value
+    .map((a) => a.runtime.cu_balance)
+    .filter((v): v is number => v !== null && v !== undefined)
+  return bals.reduce((acc, v) => acc + v, 0)
+})
 
 const estDaysAt8h = computed(() => {
   const bal = state.value?.cu_balance
@@ -63,8 +81,25 @@ const estDaysAt8h = computed(() => {
     : 2.73
   const rate = activeRate && activeRate > 0 ? activeRate : fallbackRate
   if (bal == null || !rate) return '--'
-  return locale.value === 'zh' ? `${(bal / (rate * 8)).toFixed(1)} 天` : `${(bal / (rate * 8)).toFixed(1)} d`
+  return locale.value === 'zh' ? `${(bal / (rate * 8)).toFixed(1)} 天` : `${(bal / (rate * 8)).toFixed(1)}d`
 })
+
+function accountSharePct(bal: number | null | undefined): number {
+  if (!bal || totalBalanceNum.value <= 0) return 0
+  return Math.max(2, Math.min(100, Math.round((bal / totalBalanceNum.value) * 100)))
+}
+
+function isInstAccountAuthed(inst: ModelInstance): boolean {
+  const acc = getAccountById(inst.config.account_id)
+  return Boolean(acc ? acc.runtime.authenticated : state.value?.authenticated)
+}
+
+function formatIdle(sec: number | null): string {
+  if (sec === null || sec === undefined) return t('common.idleOff')
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return locale.value === 'zh' ? `${m}分${s}秒` : `${m}m ${s}s`
+}
 
 const snippetModelOptions = computed(() =>
   instances.value.map((i) => ({
@@ -81,12 +116,14 @@ const snippetKeyOptions = computed(() =>
 )
 
 const effectiveSnippetModel = computed(
-  () => snippetModelAlias.value || runningInstances.value[0]?.model_alias || instances.value[0]?.model_alias || 'local-model'
+  () =>
+    snippetModelAlias.value ||
+    runningInstances.value[0]?.model_alias ||
+    instances.value[0]?.model_alias ||
+    'local-model'
 )
 
-const effectiveSnippetKey = computed(
-  () => snippetApiKey.value || enabledKeys.value[0]?.key || ''
-)
+const effectiveSnippetKey = computed(() => snippetApiKey.value || enabledKeys.value[0]?.key || '')
 
 const curlSnippet = computed(() => {
   const keyHeader = effectiveSnippetKey.value
@@ -96,7 +133,7 @@ const curlSnippet = computed(() => {
   -H "Content-Type: application/json"${keyHeader} \\
   -d '{
     "model": "${effectiveSnippetModel.value}",
-    "messages": [{"role": "user", "content": "Hello, introduce yourself"}],
+    "messages": [{"role": "user", "content": "你好，请介绍一下你自己"}],
     "max_tokens": 1024
   }'`
 })
@@ -118,55 +155,9 @@ for chunk in resp:
     print(chunk.choices[0].delta.content or "", end="", flush=True)`
 })
 
-const sessionColumns = computed<DataTableColumns<SessionDetail>>(() => [
-  {
-    title: locale.value === 'zh' ? '所属账号' : 'Account',
-    key: 'account_name',
-    render: (row) =>
-      h(
-        NTag,
-        { type: 'default', size: 'small', bordered: false },
-        { default: () => row.account_name || row.account_id || '--' }
-      ),
-  },
-  {
-    title: locale.value === 'zh' ? '会话名' : 'Session',
-    key: 'name',
-    render: (row) => {
-      const bound = instances.value.find(
-        (i) => i.config.session === row.name && (!row.account_id || i.config.account_id === row.account_id)
-      )
-      return h(
-        NTag,
-        { type: bound ? 'primary' : 'default', size: 'small' },
-        { default: () => (bound ? `${row.name} (${bound.name})` : row.name) }
-      )
-    },
-  },
-  {
-    title: locale.value === 'zh' ? '实际运行显卡' : 'Active GPU',
-    key: 'hardware',
-    render: (row) =>
-      h(NTag, { type: 'info', size: 'small', bordered: false }, { default: () => row.hardware || '--' }),
-  },
-  { title: locale.value === 'zh' ? '规格' : 'Shape', key: 'shape' },
-  { title: locale.value === 'zh' ? '节点 ID' : 'Endpoint', key: 'endpoint', ellipsis: { tooltip: true } },
-])
-
-function isInstAccountAuthed(inst: ModelInstance): boolean {
-  const acc = getAccountById(inst.config.account_id)
-  return Boolean(acc ? acc.runtime.authenticated : state.value?.authenticated)
-}
-
-function formatIdle(sec: number | null): string {
-  if (sec === null || sec === undefined) return locale.value === 'zh' ? '未启用' : 'Off'
-  const m = Math.floor(sec / 60)
-  const s = sec % 60
-  return locale.value === 'zh' ? `${m}分${s}秒` : `${m}m ${s}s`
-}
-
 function openSnippets(inst?: ModelInstance) {
-  snippetModelAlias.value = inst?.model_alias || runningInstances.value[0]?.model_alias || instances.value[0]?.model_alias || ''
+  snippetModelAlias.value =
+    inst?.model_alias || runningInstances.value[0]?.model_alias || instances.value[0]?.model_alias || ''
   snippetApiKey.value = enabledKeys.value[0]?.key || ''
   showSnippetModal.value = true
 }
@@ -184,54 +175,13 @@ function goNewModel() {
   router.push({ name: 'deploy', query: { new: '1' } })
 }
 
-async function handleOAuthStart() {
-  oauthLoading.value = true
+async function copyText(val: string, label: string) {
   try {
-    const res = await api.oauthStart()
-    oauthUrl.value = res.oauth_url
-    message.info(locale.value === 'zh' ? '已生成授权链接，请在浏览器授权后粘贴 Code' : 'OAuth URL generated')
-  } catch (err: any) {
-    message.error(err.message || 'OAuth start failed')
-  } finally {
-    oauthLoading.value = false
+    await navigator.clipboard.writeText(val)
+    message.success(t('common.copied', { label }))
+  } catch {
+    message.info(val)
   }
-}
-
-async function handleOAuthSubmit() {
-  if (!oauthCode.value.trim()) return
-  oauthLoading.value = true
-  try {
-    const snap = await api.oauthSubmit(oauthCode.value.trim())
-    applySnapshot(snap, false)
-    oauthCode.value = ''
-    oauthUrl.value = ''
-    message.success(locale.value === 'zh' ? 'Google Colab 登录成功，已自动检测可用 GPU！' : 'Google Colab login succeeded!')
-  } catch (err: any) {
-    message.error(err.message || 'OAuth submit failed')
-  } finally {
-    oauthLoading.value = false
-  }
-}
-
-function confirmLogout() {
-  dialog.warning({
-    title: locale.value === 'zh' ? '退出 Google Colab 登录？' : 'Logout from Google Colab?',
-    content:
-      locale.value === 'zh'
-        ? '将清除容器内保存的 OAuth2 令牌并断开本地隧道（不会销毁云端已有 VM）。'
-        : 'Clears cached OAuth2 credentials and closes local tunnels (cloud VMs remain running).',
-    positiveText: t('common.confirm'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: async () => {
-      busy.value = true
-      try {
-        applySnapshot(await api.logout(), false)
-        message.success(locale.value === 'zh' ? '已退出 Colab 登录' : 'Logged out')
-      } finally {
-        busy.value = false
-      }
-    },
-  })
 }
 
 async function handleInstanceDeploy(inst: ModelInstance) {
@@ -242,7 +192,7 @@ async function handleInstanceDeploy(inst: ModelInstance) {
     await fetchStatus(false, false)
     router.push({ name: 'logs', query: { instance: inst.id } })
   } catch (err: any) {
-    message.error(err.message || 'Deploy failed')
+    message.error(err.message || (locale.value === 'zh' ? '部署失败' : 'Deploy failed'))
   } finally {
     actionBusyId.value = null
   }
@@ -255,7 +205,7 @@ async function handleInstanceStart(inst: ModelInstance) {
     message.success(locale.value === 'zh' ? `正在启动/恢复「${inst.name}」...` : `Starting ${inst.name}...`)
     await fetchStatus(false, false)
   } catch (err: any) {
-    message.error(err.message || 'Start failed')
+    message.error(err.message || (locale.value === 'zh' ? '启动失败' : 'Start failed'))
   } finally {
     actionBusyId.value = null
   }
@@ -271,11 +221,11 @@ async function handleInstancePause(inst: ModelInstance, stopRemoteServer: boolea
           ? `「${inst.name}」已暂停并清空显存`
           : `${inst.name} paused & VRAM cleared`
         : locale.value === 'zh'
-          ? `「${inst.name}」已暂停对外转发 (503)`
-          : `${inst.name} traffic paused (503)`
+          ? `「${inst.name}」已暂停对外转发`
+          : `${inst.name} traffic paused`
     )
   } catch (err: any) {
-    message.error(err.message || 'Pause failed')
+    message.error(err.message || (locale.value === 'zh' ? '暂停失败' : 'Pause failed'))
   } finally {
     actionBusyId.value = null
   }
@@ -290,14 +240,14 @@ async function handleInstanceReconnect(inst: ModelInstance) {
     message.success(
       updated?.runtime.remote_healthy
         ? locale.value === 'zh'
-          ? `「${inst.name}」隧道已重连，模型健康！`
+          ? `「${inst.name}」隧道已重连，服务健康`
           : `${inst.name} tunnel reconnected & healthy`
         : locale.value === 'zh'
-          ? `「${inst.name}」隧道已重启，但远端模型未响应`
-          : `${inst.name} tunnel restarted (upstream not healthy yet)`
+          ? `「${inst.name}」隧道已重启，但远端服务尚未响应`
+          : `${inst.name} tunnel restarted (upstream not ready)`
     )
   } catch (err: any) {
-    message.error(err.message || 'Reconnect failed')
+    message.error(err.message || (locale.value === 'zh' ? '重连失败' : 'Reconnect failed'))
   } finally {
     actionBusyId.value = null
   }
@@ -305,10 +255,10 @@ async function handleInstanceReconnect(inst: ModelInstance) {
 
 function confirmStopInstance(inst: ModelInstance) {
   dialog.error({
-    title: locale.value === 'zh' ? `释放「${inst.name}」的 Colab GPU？` : `Release GPU for ${inst.name}?`,
+    title: locale.value === 'zh' ? `释放「${inst.name}」的云端 GPU？` : `Release GPU for ${inst.name}?`,
     content:
       locale.value === 'zh'
-        ? `将立即中止部署/断开隧道并销毁会话「${inst.config.session}」（显卡：${inst.runtime.active_gpu || inst.config.gpu}），停止该实例计费。`
+        ? `将立即断开隧道并销毁会话「${inst.config.session}」（显卡：${inst.runtime.active_gpu || inst.config.gpu}），停止该实例计费。`
         : `Stops tunnel/deploy and terminates Colab session "${inst.config.session}" immediately.`,
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
@@ -316,9 +266,9 @@ function confirmStopInstance(inst: ModelInstance) {
       actionBusyId.value = inst.id
       try {
         applySnapshot(await api.stopInstance(inst.id), false)
-        message.success(locale.value === 'zh' ? `已释放「${inst.name}」的 Colab GPU` : `Released ${inst.name}`)
+        message.success(locale.value === 'zh' ? `已释放「${inst.name}」的云端 GPU` : `Released ${inst.name}`)
       } catch (err: any) {
-        message.error(err.message || 'Stop failed')
+        message.error(err.message || (locale.value === 'zh' ? '释放失败' : 'Stop failed'))
       } finally {
         actionBusyId.value = null
       }
@@ -328,18 +278,18 @@ function confirmStopInstance(inst: ModelInstance) {
 
 function confirmStopAll() {
   dialog.error({
-    title: locale.value === 'zh' ? '紧急清空全部 Colab 会话？' : 'Stop ALL Colab Sessions?',
+    title: locale.value === 'zh' ? '紧急清空全部云端会话？' : 'Stop ALL Colab Sessions?',
     content:
       locale.value === 'zh'
-        ? '将执行 colab stop --all 强制销毁当前账号下所有活跃与孤立 GPU/TPU 会话，确保账单费率彻底归零。'
-        : 'Runs `colab stop --all` to terminate every active GPU/TPU assignment immediately.',
+        ? '将销毁全部已登录账号下的活跃 GPU/TPU 会话，确保实时耗率彻底归零。'
+        : 'Terminates every active GPU/TPU assignment across all signed-in accounts.',
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       busy.value = true
       try {
         applySnapshot(await api.stopAllSessions(), false)
-        message.success(locale.value === 'zh' ? '已清空所有 Colab 会话，费率归零！' : 'All sessions stopped!')
+        message.success(locale.value === 'zh' ? '已清空所有云端会话，耗率归零' : 'All sessions stopped')
       } catch (err: any) {
         message.error(err.message || 'Stop all failed')
       } finally {
@@ -349,358 +299,600 @@ function confirmStopAll() {
   })
 }
 
-async function copyText(val: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(val)
-    message.success(t('common.copied', { label }))
-  } catch {
-    message.info(val)
+function buildMoreMenu(inst: ModelInstance): DropdownOption[] {
+  const authed = isInstAccountAuthed(inst)
+  const opts: DropdownOption[] = []
+  if (['paused', 'stopped', 'idle'].includes(inst.runtime.phase)) {
+    opts.push({
+      label: t('overview.btnStart'),
+      key: 'start',
+      disabled: !authed || isInstanceBusy(inst),
+      icon: () => h(NIcon, null, { default: () => h(PlayOutline) }),
+    })
   }
+  if (inst.runtime.phase === 'running') {
+    opts.push({
+      label: t('overview.btnPause'),
+      key: 'pause',
+      icon: () => h(NIcon, null, { default: () => h(PauseOutline) }),
+    })
+  }
+  if (['running', 'paused'].includes(inst.runtime.phase)) {
+    opts.push({
+      label: t('overview.btnPauseVram'),
+      key: 'pause_vram',
+      icon: () => h(NIcon, null, { default: () => h(PauseOutline) }),
+    })
+  }
+  opts.push(
+    {
+      label: t('overview.btnReconnect'),
+      key: 'reconnect',
+      disabled: !authed,
+      icon: () => h(NIcon, null, { default: () => h(LinkOutline) }),
+    },
+    {
+      label: t('overview.btnConfig'),
+      key: 'config',
+      icon: () => h(NIcon, null, { default: () => h(SettingsOutline) }),
+    },
+    {
+      label: t('overview.btnApi'),
+      key: 'api',
+      icon: () => h(NIcon, null, { default: () => h(CodeSlashOutline) }),
+    }
+  )
+  return opts
 }
+
+function handleMoreSelect(inst: ModelInstance, key: string) {
+  if (key === 'start') handleInstanceStart(inst)
+  else if (key === 'pause') handleInstancePause(inst, false)
+  else if (key === 'pause_vram') handleInstancePause(inst, true)
+  else if (key === 'reconnect') handleInstanceReconnect(inst)
+  else if (key === 'config') goConfigure(inst)
+  else if (key === 'api') openSnippets(inst)
+}
+
+const sessionColumns = computed<DataTableColumns<SessionDetail>>(() => [
+  {
+    title: locale.value === 'zh' ? '所属账号' : 'Account',
+    key: 'account_name',
+    width: 120,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', bordered: false },
+        { default: () => row.account_name || row.account_id || '--' }
+      ),
+  },
+  {
+    title: locale.value === 'zh' ? '会话名' : 'Session',
+    key: 'name',
+    render: (row) => {
+      const bound = instances.value.find(
+        (i) => i.config.session === row.name && (!row.account_id || i.config.account_id === row.account_id)
+      )
+      return h(
+        NTag,
+        { type: bound ? 'primary' : 'default', size: 'small', bordered: false },
+        { default: () => (bound ? `${row.name} · ${bound.name}` : row.name) }
+      )
+    },
+  },
+  {
+    title: locale.value === 'zh' ? '显卡' : 'GPU',
+    key: 'hardware',
+    width: 90,
+    render: (row) =>
+      h(NTag, { type: 'info', size: 'small', bordered: false }, { default: () => row.hardware || '--' }),
+  },
+  {
+    title: locale.value === 'zh' ? '内存规格' : 'Shape',
+    key: 'shape',
+    width: 100,
+  },
+])
+
+const modelColumns = computed<DataTableColumns<ModelInstance>>(() => [
+  {
+    title: t('overview.colModel'),
+    key: 'name',
+    minWidth: 250,
+    render: (inst) =>
+      h('div', { class: 'tbl-model-cell' }, [
+        h('div', { class: 'tbl-model-name' }, inst.name),
+        h('div', { class: 'tbl-model-sub' }, [
+          h(
+            'code',
+            {
+              class: 'id-chip mono',
+              title: locale.value === 'zh' ? '点击复制 Model ID' : 'Click to copy Model ID',
+              onClick: () => copyText(inst.model_alias, 'Model ID'),
+            },
+            inst.model_alias
+          ),
+          h('span', { class: 'repo-sub', title: inst.config.hf_repo }, inst.config.hf_repo),
+        ]),
+      ]),
+  },
+  {
+    title: t('overview.colAccountGpu'),
+    key: 'account',
+    width: 175,
+    render: (inst) =>
+      h('div', { class: 'tbl-stack' }, [
+        h(NSpace, { size: 6, align: 'center' }, () => [
+          h(
+            NTag,
+            { type: 'info', size: 'small', round: true, bordered: false },
+            { default: () => inst.runtime.active_gpu || inst.config.gpu }
+          ),
+          h('span', { style: 'font-size: 12.5px; font-weight: 500' }, inst.account_name || inst.config.account_id),
+        ]),
+        h(
+          'div',
+          { class: 'tbl-muted mono' },
+          `${inst.config.session} · :${inst.tunnel_port}`
+        ),
+      ]),
+  },
+  {
+    title: t('overview.colStatus'),
+    key: 'status',
+    width: 175,
+    render: (inst) => {
+      const meta = phaseMetaFor(inst.runtime.phase)
+      const nodes: any[] = [
+        h(NTag, { type: meta.type, size: 'small', round: true }, { default: () => meta.label }),
+      ]
+      if (inst.config.schedule_enabled) {
+        nodes.push(
+          h(
+            NTag,
+            {
+              size: 'tiny',
+              round: true,
+              bordered: false,
+              type: inst.schedule_status?.in_window ? 'success' : 'default',
+            },
+            {
+              icon: () => h(NIcon, { size: 12 }, { default: () => h(TimeOutline) }),
+              default: () => `${inst.config.schedule_start}–${inst.config.schedule_end}`,
+            }
+          )
+        )
+      }
+      return h('div', { class: 'tbl-stack' }, [
+        h(NSpace, { size: 6, align: 'center', wrap: true }, () => nodes),
+        inst.runtime.last_error
+          ? h('div', { class: 'tbl-err', title: inst.runtime.last_error }, inst.runtime.last_error)
+          : null,
+      ])
+    },
+  },
+  {
+    title: t('overview.colSpec'),
+    key: 'spec',
+    width: 210,
+    render: (inst) => {
+      const quant = inst.runtime.deploy_summary?.quant || inst.config.quant
+      const ctx = inst.runtime.deploy_summary?.ctx_size || inst.config.ctx_size
+      return h('div', { class: 'tbl-stack' }, [
+        h(
+          'div',
+          { style: 'font-size: 12.5px' },
+          locale.value === 'zh' ? `量化 ${quant} · 上下文 ${ctx}` : `${quant} · ctx ${ctx}`
+        ),
+        h(
+          'div',
+          { class: 'tbl-muted tabular' },
+          locale.value === 'zh'
+            ? `${inst.runtime.total_api_requests} 次调用 · 空闲释放：${formatIdle(inst.idle_remaining_seconds)}`
+            : `${inst.runtime.total_api_requests} calls · idle ${formatIdle(inst.idle_remaining_seconds)}`
+        ),
+      ])
+    },
+  },
+  {
+    title: t('overview.colActions'),
+    key: 'actions',
+    width: 210,
+    fixed: 'right',
+    render: (inst) => {
+      const authed = isInstAccountAuthed(inst)
+      const busyNow = actionBusyId.value === inst.id || isInstanceBusy(inst)
+      const isRunning = inst.runtime.phase === 'running'
+      const isPaused = inst.runtime.phase === 'paused'
+
+      const primaryBtn = isRunning
+        ? h(
+            NButton,
+            { size: 'tiny', type: 'primary', secondary: true, onClick: () => goChat(inst) },
+            {
+              icon: () => h(NIcon, null, { default: () => h(ChatbubblesOutline) }),
+              default: () => t('overview.btnChat'),
+            }
+          )
+        : isPaused
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                type: 'success',
+                loading: actionBusyId.value === inst.id,
+                disabled: !authed || busyNow,
+                onClick: () => handleInstanceStart(inst),
+              },
+              {
+                icon: () => h(NIcon, null, { default: () => h(PlayOutline) }),
+                default: () => t('overview.btnStart'),
+              }
+            )
+          : h(
+              NButton,
+              {
+                size: 'tiny',
+                type: 'primary',
+                loading: actionBusyId.value === inst.id,
+                disabled: !authed || busyNow,
+                onClick: () => handleInstanceDeploy(inst),
+              },
+              {
+                icon: () => h(NIcon, null, { default: () => h(RocketOutline) }),
+                default: () => t('overview.btnDeploy'),
+              }
+            )
+
+      return h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
+        primaryBtn,
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'error',
+            secondary: true,
+            disabled: !authed,
+            loading: actionBusyId.value === inst.id,
+            onClick: () => confirmStopInstance(inst),
+          },
+          {
+            icon: () => h(NIcon, null, { default: () => h(PowerOutline) }),
+            default: () => t('overview.btnStop'),
+          }
+        ),
+        h(
+          NDropdown,
+          {
+            trigger: 'click',
+            options: buildMoreMenu(inst),
+            onSelect: (k: string) => handleMoreSelect(inst, k),
+          },
+          {
+            default: () =>
+              h(
+                NButton,
+                { size: 'tiny', secondary: true, title: t('common.more') },
+                { icon: () => h(NIcon, null, { default: () => h(EllipsisHorizontalOutline) }) }
+              ),
+          }
+        ),
+      ])
+    },
+  },
+])
 </script>
 
 <template>
-  <n-space vertical :size="16" v-if="state">
+  <n-space vertical :size="18" v-if="state">
+    <!-- Compact Onboarding Callout when no account signed in -->
+    <n-alert v-if="authenticatedAccounts.length === 0" type="info" :title="t('overview.needLoginTitle')">
+      <n-space align="center" justify="space-between" wrap>
+        <span>{{ t('overview.needLoginDesc') }}</span>
+        <n-button size="small" type="primary" @click="router.push({ name: 'accounts' })">
+          <template #icon><n-icon><PeopleOutline /></n-icon></template>
+          {{ t('overview.goAccounts') }}
+        </n-button>
+      </n-space>
+    </n-alert>
+
     <n-alert v-if="state.last_error" type="error" :title="t('overview.lastError')" closable>
       {{ state.last_error }}
     </n-alert>
 
-    <!-- KPI Row -->
-    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="14" :y-gap="14">
+    <!-- Row 1: 4 Signature Sub2API KPI Cards -->
+    <n-grid cols="1 s:2 l:4" responsive="screen" :x-gap="16" :y-gap="16">
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('overview.kpiModels')">
-            <template #default>
-              <span style="font-weight: 700">{{ runningInstances.length }} / {{ instances.length }}</span>
-            </template>
-            <template #suffix>
-              <n-tag :type="runningInstances.length > 0 ? 'success' : 'default'" size="tiny" round style="margin-left: 6px">
-                {{ state.active_gpu || t('layout.noRunningGpu') }}
-              </n-tag>
-            </template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('overview.kpiModelsSub', { running: runningInstances.length, total: instances.length }) }}
-          </n-text>
-        </n-card>
+        <div class="dash-kpi clickable" @click="router.push({ name: 'accounts' })">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('overview.kpiBalance') }}</span>
+            <div class="dash-kpi-icon emerald">
+              <n-icon :size="18"><WalletOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ state.cu_balance !== null && state.cu_balance !== undefined ? state.cu_balance.toFixed(2) : '--' }}</span>
+            <span v-if="state.cu_balance !== null" class="dash-kpi-unit">CU</span>
+          </div>
+          <div class="dash-kpi-sub">
+            {{
+              t('overview.kpiBalanceSub', {
+                auth: authenticatedAccounts.length,
+                total: accounts.length,
+                days: estDaysAt8h,
+              })
+            }}
+          </div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small" style="cursor: pointer" @click="router.push({ name: 'accounts' })">
-          <n-statistic :label="t('overview.kpiBalance')" :value="state.cu_balance ?? '--'">
-            <template #suffix v-if="state.cu_balance !== null">CU</template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('layout.accountsCount', { auth: authenticatedAccounts.length, total: accounts.length }) }} ·
+        <div class="dash-kpi">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('overview.kpiRate') }}</span>
+            <div class="dash-kpi-icon amber">
+              <n-icon :size="18"><FlashOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ state.cu_rate !== null && state.cu_rate !== undefined ? state.cu_rate.toFixed(2) : '--' }}</span>
+            <span v-if="state.cu_rate !== null" class="dash-kpi-unit">{{ t('common.cuPerHr') }}</span>
+          </div>
+          <div class="dash-kpi-sub">
             {{ t('overview.kpiAssignments', { n: state.active_assignments }) }}
-          </n-text>
-        </n-card>
+          </div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('overview.kpiRate')" :value="state.cu_rate !== null ? state.cu_rate.toFixed(2) : '--'">
-            <template #suffix v-if="state.cu_rate !== null">CU/hr</template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('overview.kpiEstDays', { days: estDaysAt8h }) }}
-          </n-text>
-        </n-card>
+        <div class="dash-kpi clickable" @click="router.push({ name: 'deploy' })">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('overview.kpiModels') }}</span>
+            <div class="dash-kpi-icon blue">
+              <n-icon :size="18"><HardwareChipOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ runningInstances.length }} / {{ instances.length }}</span>
+            <n-tag
+              v-if="state.active_gpu"
+              type="success"
+              size="tiny"
+              round
+              :bordered="false"
+            >
+              {{ state.active_gpu }}
+            </n-tag>
+          </div>
+          <div class="dash-kpi-sub">
+            {{ t('overview.kpiModelsSub', { running: runningInstances.length, total: instances.length }) }}
+          </div>
+        </div>
       </n-grid-item>
 
       <n-grid-item>
-        <n-card size="small">
-          <n-statistic :label="t('overview.kpiGateway')">
-            <template #default>
-              <n-space align="center" :size="6">
-                <n-tag :type="runningInstances.length > 0 ? 'success' : 'warning'" size="small">
-                  {{ runningInstances.length > 0 ? t('overview.gatewayReady', { n: runningInstances.length }) : t('overview.gatewayIdle') }}
+        <div class="dash-kpi clickable" @click="router.push({ name: 'keys' })">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">{{ t('overview.kpiCalls') }}</span>
+            <div class="dash-kpi-icon violet">
+              <n-icon :size="18"><PulseOutline /></n-icon>
+            </div>
+          </div>
+          <div class="dash-kpi-value">
+            <span>{{ state.total_api_requests || 0 }}</span>
+            <span class="dash-kpi-unit">{{ locale === 'zh' ? '次' : 'reqs' }}</span>
+          </div>
+          <div class="dash-kpi-sub">
+            <n-tag :type="requireApiKey ? 'info' : 'default'" size="tiny" :bordered="false" round>
+              {{ requireApiKey ? t('overview.kpiAuthOn', { n: enabledKeys.length }) : t('overview.kpiAuthOff') }}
+            </n-tag>
+          </div>
+        </div>
+      </n-grid-item>
+    </n-grid>
+
+    <!-- Row 2: Sub2API 2-Column Visual Analytics (7 + 5) -->
+    <n-grid cols="1 l:12" responsive="screen" :x-gap="16" :y-gap="16">
+      <!-- Left: Account Quota Distribution & Active Cloud Sessions -->
+      <n-grid-item :span="7">
+        <n-card :title="t('overview.quotaCardTitle')" size="medium" style="height: 100%">
+          <template #header-extra>
+            <n-space :size="8">
+              <n-button
+                v-if="state.authenticated && state.active_assignments > 0"
+                size="tiny"
+                type="error"
+                secondary
+                :disabled="busy"
+                @click="confirmStopAll"
+              >
+                <template #icon><n-icon><WarningOutline /></n-icon></template>
+                {{ t('overview.stopAll') }}
+              </n-button>
+              <n-button size="tiny" secondary @click="router.push({ name: 'accounts' })">
+                <template #icon><n-icon><PeopleOutline /></n-icon></template>
+                {{ t('overview.manageAccounts') }}
+              </n-button>
+            </n-space>
+          </template>
+
+          <n-space vertical :size="14">
+            <!-- Account Quota Progress Bars -->
+            <div class="acct-dist-list">
+              <div
+                v-for="acc in accounts"
+                :key="acc.id"
+                class="acct-dist-row"
+                @click="router.push({ name: 'accounts' })"
+              >
+                <div class="acct-dist-head">
+                  <div class="acct-dist-left">
+                    <span class="status-dot" :class="acc.runtime.authenticated ? 'online' : 'idle'" />
+                    <span class="acct-dist-name">{{ acc.name }}</span>
+                    <span v-if="acc.email" class="acct-dist-email mono">{{ acc.email }}</span>
+                  </div>
+                  <div class="acct-dist-right tabular">
+                    <strong>
+                      {{
+                        acc.runtime.cu_balance !== null && acc.runtime.cu_balance !== undefined
+                          ? `${acc.runtime.cu_balance.toFixed(2)} CU`
+                          : t('accounts.unauthed')
+                      }}
+                    </strong>
+                    <span v-if="acc.runtime.authenticated && totalBalanceNum > 0" class="acct-dist-pct">
+                      {{ t('overview.quotaShare', { pct: accountSharePct(acc.runtime.cu_balance) }) }}
+                    </span>
+                  </div>
+                </div>
+                <div class="acct-bar-track">
+                  <div
+                    class="acct-bar-fill"
+                    :style="{ width: acc.runtime.authenticated ? `${accountSharePct(acc.runtime.cu_balance)}%` : '0%' }"
+                  />
+                </div>
+                <div class="acct-dist-foot">
+                  <n-space :size="4" wrap>
+                    <n-tag
+                      v-for="(info, gk) in acc.runtime.gpu_availability"
+                      :key="gk"
+                      v-show="info.available"
+                      size="tiny"
+                      :bordered="false"
+                      type="success"
+                    >
+                      {{ gk }}
+                    </n-tag>
+                  </n-space>
+                  <span class="tbl-muted tabular">
+                    {{ (acc.runtime.cu_rate || 0).toFixed(2) }} {{ t('common.cuPerHr') }} ·
+                    {{ acc.runtime.active_assignments }} {{ locale === 'zh' ? '节点' : 'VM' }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Active Sessions Compact Section -->
+            <div class="sub-block">
+              <div class="sub-block-title">{{ t('overview.activeSessionsSub') }}</div>
+              <n-data-table
+                v-if="state.sessions_detail?.length"
+                :columns="sessionColumns"
+                :data="state.sessions_detail"
+                size="small"
+                :bordered="false"
+              />
+              <div v-else class="compact-empty">
+                <span class="status-dot idle" />
+                <span>{{ t('overview.noSessionsCompact') }}</span>
+              </div>
+            </div>
+          </n-space>
+        </n-card>
+      </n-grid-item>
+
+      <!-- Right: Gateway Health & Quick Connect -->
+      <n-grid-item :span="5">
+        <n-card :title="t('overview.gatewayCardTitle')" size="medium" style="height: 100%">
+          <template #header-extra>
+            <n-button size="tiny" secondary @click="openSnippets()">
+              <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
+              {{ t('overview.snippets') }}
+            </n-button>
+          </template>
+
+          <n-space vertical :size="14">
+            <div class="gateway-url-box">
+              <div class="gateway-url-label">{{ t('overview.gatewayAddress') }}</div>
+              <div class="gateway-url-row">
+                <code class="mono gateway-url-text">{{ apiBaseUrl }}</code>
+                <n-button size="tiny" secondary @click="copyText(apiBaseUrl, 'Base URL')">
+                  <template #icon><n-icon><CopyOutline /></n-icon></template>
+                  {{ t('common.copy') }}
+                </n-button>
+              </div>
+            </div>
+
+            <div class="health-list">
+              <div class="health-row">
+                <span class="health-label">{{ t('overview.healthGateway') }}</span>
+                <n-tag :type="runningInstances.length > 0 ? 'success' : 'default'" size="small" round :bordered="false">
+                  {{
+                    runningInstances.length > 0
+                      ? t('overview.gatewayReady', { n: runningInstances.length })
+                      : t('overview.gatewayIdle')
+                  }}
                 </n-tag>
-                <n-tag
-                  :type="requireApiKey ? 'info' : 'default'"
-                  size="small"
-                  :bordered="false"
-                  style="cursor: pointer"
-                  @click="router.push({ name: 'keys' })"
-                >
+              </div>
+              <div class="health-row">
+                <span class="health-label">{{ t('overview.healthAuth') }}</span>
+                <n-tag :type="requireApiKey ? 'info' : 'warning'" size="small" round :bordered="false">
                   {{ requireApiKey ? t('overview.kpiAuthOn', { n: enabledKeys.length }) : t('overview.kpiAuthOff') }}
                 </n-tag>
-              </n-space>
-            </template>
-          </n-statistic>
-          <n-text depth="3" style="font-size: 12px">
-            {{ t('overview.kpiRequests', { n: state.total_api_requests || 0 }) }} · {{ apiBaseUrl }}
-          </n-text>
+              </div>
+              <div class="health-row">
+                <span class="health-label">{{ t('overview.healthSchedule') }}</span>
+                <span class="health-val tabular">
+                  {{ t('overview.healthScheduleVal', { on: scheduledCount, total: instances.length }) }}
+                </span>
+              </div>
+              <div class="health-row">
+                <span class="health-label">{{ t('overview.healthAccounts') }}</span>
+                <span class="health-val tabular">{{ authenticatedAccounts.length }} / {{ accounts.length }}</span>
+              </div>
+            </div>
+
+            <n-space :size="8" wrap>
+              <n-button size="small" type="primary" @click="goNewModel">
+                <template #icon><n-icon><AddOutline /></n-icon></template>
+                {{ t('overview.newModel') }}
+              </n-button>
+              <n-button size="small" secondary @click="router.push({ name: 'keys' })">
+                <template #icon><n-icon><KeyOutline /></n-icon></template>
+                {{ t('overview.manageKeys') }}
+              </n-button>
+            </n-space>
+          </n-space>
         </n-card>
       </n-grid-item>
     </n-grid>
 
-    <!-- Multi-Model Showcase Wall -->
+    <!-- Row 3: Clean Structured Model Instances Table -->
     <n-card :title="t('overview.modelsTitle')" size="medium">
       <template #header-extra>
-        <n-space :size="8" wrap>
-          <n-button size="small" secondary @click="copyText(apiBaseUrl, 'OpenAI Base URL')">
-            <template #icon><n-icon><CopyOutline /></n-icon></template>
-            {{ apiBaseUrl }}
-          </n-button>
-          <n-button size="small" secondary @click="openSnippets()">
-            <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
-            {{ t('overview.snippets') }}
-          </n-button>
-          <n-button size="small" secondary @click="router.push({ name: 'accounts' })">
-            <template #icon><n-icon><PeopleOutline /></n-icon></template>
-            {{ t('overview.manageAccounts') }}
-          </n-button>
-          <n-button size="small" secondary @click="router.push({ name: 'keys' })">
-            <template #icon><n-icon><KeyOutline /></n-icon></template>
-            {{ t('overview.manageKeys') }}
-          </n-button>
-          <n-button size="small" type="primary" @click="goNewModel">
-            <template #icon><n-icon><AddOutline /></n-icon></template>
-            {{ t('overview.newModel') }}
-          </n-button>
-        </n-space>
+        <n-button size="small" type="primary" @click="goNewModel">
+          <template #icon><n-icon><AddOutline /></n-icon></template>
+          {{ t('overview.newModel') }}
+        </n-button>
       </template>
 
-      <n-empty v-if="!instances.length" :description="t('overview.emptyModels')" style="padding: 28px 0" />
-
-      <n-grid v-else cols="1 m:2 xl:3" responsive="screen" :x-gap="14" :y-gap="14">
-        <n-grid-item v-for="inst in instances" :key="inst.id">
-          <div class="model-card" :class="{ live: inst.runtime.phase === 'running' }">
-            <div class="model-card-head">
-              <div class="model-card-title-wrap">
-                <span class="model-card-title">{{ inst.name }}</span>
-                <n-tag :type="phaseMetaFor(inst.runtime.phase).type" size="tiny" round>
-                  {{ phaseMetaFor(inst.runtime.phase).label }}
-                </n-tag>
-              </div>
-              <n-tag type="info" size="small" :bordered="false" round>
-                {{ inst.runtime.active_gpu || inst.config.gpu }}
-              </n-tag>
-            </div>
-
-            <div class="model-card-meta">
-              <div class="meta-row">
-                <span class="meta-label">Model ID:</span>
-                <code class="meta-code" @click="copyText(inst.model_alias, 'Model ID')" title="Click to copy">
-                  {{ inst.model_alias }}
-                </code>
-              </div>
-              <div class="meta-row">
-                <span class="meta-label">Repo:</span>
-                <span class="meta-val" :title="inst.config.hf_repo">{{ inst.config.hf_repo }}</span>
-              </div>
-              <div class="meta-row">
-                <span class="meta-label">Account / Session:</span>
-                <span class="meta-val mono">
-                  {{ inst.account_name || inst.config.account_id }} · {{ inst.config.session }} · :{{ inst.tunnel_port }}
-                </span>
-              </div>
-              <div class="meta-row">
-                <span class="meta-label">Spec / Calls:</span>
-                <span class="meta-val">
-                  {{ inst.runtime.deploy_summary?.quant || inst.config.quant }} ·
-                  ctx {{ inst.runtime.deploy_summary?.ctx_size || inst.config.ctx_size }} ·
-                  {{ inst.runtime.total_api_requests }} req ·
-                  idle {{ formatIdle(inst.idle_remaining_seconds) }}
-                </span>
-              </div>
-              <div v-if="inst.config.schedule_enabled" class="meta-row">
-                <span class="meta-label">
-                  <n-icon :size="12" style="vertical-align: -1px"><TimeOutline /></n-icon>
-                  {{ locale === 'zh' ? '定时:' : 'Schedule:' }}
-                </span>
-                <n-tag
-                  size="tiny"
-                  round
-                  :bordered="false"
-                  :type="inst.schedule_status?.in_window ? 'success' : 'default'"
-                >
-                  {{ inst.config.schedule_start }}–{{ inst.config.schedule_end }}
-                  ({{ inst.schedule_status?.in_window ? t('overview.scheduleInWindow') : t('overview.scheduleSleeping') }})
-                </n-tag>
-              </div>
-            </div>
-
-            <n-alert v-if="inst.runtime.last_error" type="error" :show-icon="false" style="padding: 6px 10px; font-size: 12px">
-              {{ inst.runtime.last_error }}
-            </n-alert>
-
-            <div class="model-card-actions">
-              <n-button
-                v-if="['idle', 'stopped', 'error'].includes(inst.runtime.phase)"
-                size="tiny"
-                type="primary"
-                :loading="actionBusyId === inst.id"
-                :disabled="!isInstAccountAuthed(inst) || isInstanceBusy(inst)"
-                @click="handleInstanceDeploy(inst)"
-              >
-                <template #icon><n-icon><RocketOutline /></n-icon></template>
-                {{ t('overview.btnDeploy') }}
-              </n-button>
-
-              <n-button
-                v-if="['paused', 'stopped', 'idle'].includes(inst.runtime.phase)"
-                size="tiny"
-                type="success"
-                secondary
-                :loading="actionBusyId === inst.id"
-                :disabled="!isInstAccountAuthed(inst) || isInstanceBusy(inst)"
-                @click="handleInstanceStart(inst)"
-              >
-                <template #icon><n-icon><PlayOutline /></n-icon></template>
-                {{ t('overview.btnStart') }}
-              </n-button>
-
-              <n-button
-                v-if="inst.runtime.phase === 'running'"
-                size="tiny"
-                type="warning"
-                secondary
-                :loading="actionBusyId === inst.id"
-                @click="handleInstancePause(inst, false)"
-              >
-                <template #icon><n-icon><PauseOutline /></n-icon></template>
-                {{ t('overview.btnPause') }}
-              </n-button>
-
-              <n-button
-                v-if="['running', 'paused'].includes(inst.runtime.phase)"
-                size="tiny"
-                secondary
-                :loading="actionBusyId === inst.id"
-                @click="handleInstancePause(inst, true)"
-              >
-                {{ t('overview.btnPauseVram') }}
-              </n-button>
-
-              <n-button
-                v-if="inst.runtime.phase === 'running'"
-                size="tiny"
-                type="primary"
-                ghost
-                @click="goChat(inst)"
-              >
-                <template #icon><n-icon><ChatbubblesOutline /></n-icon></template>
-                {{ t('overview.btnChat') }}
-              </n-button>
-
-              <n-button
-                size="tiny"
-                secondary
-                :loading="actionBusyId === inst.id"
-                :disabled="!isInstAccountAuthed(inst)"
-                @click="handleInstanceReconnect(inst)"
-              >
-                <template #icon><n-icon><LinkOutline /></n-icon></template>
-                {{ t('overview.btnReconnect') }}
-              </n-button>
-
-              <n-button size="tiny" secondary @click="goConfigure(inst)">
-                <template #icon><n-icon><SettingsOutline /></n-icon></template>
-                {{ t('overview.btnConfig') }}
-              </n-button>
-
-              <n-button size="tiny" secondary @click="openSnippets(inst)">
-                <template #icon><n-icon><CodeSlashOutline /></n-icon></template>
-                API
-              </n-button>
-
-              <n-button
-                size="tiny"
-                type="error"
-                secondary
-                :loading="actionBusyId === inst.id"
-                :disabled="!isInstAccountAuthed(inst)"
-                @click="confirmStopInstance(inst)"
-              >
-                <template #icon><n-icon><PowerOutline /></n-icon></template>
-                {{ t('overview.btnStop') }}
-              </n-button>
-            </div>
-          </div>
-        </n-grid-item>
-      </n-grid>
-    </n-card>
-
-    <!-- Colab Account & Cloud Sessions -->
-    <n-card :title="t('overview.accountTitle')" size="medium">
-      <template #header-extra>
-        <n-space :size="8" wrap>
-          <n-button size="small" secondary @click="router.push({ name: 'accounts' })">
-            <template #icon><n-icon><PeopleOutline /></n-icon></template>
-            {{ t('overview.manageAccounts') }} ({{ authenticatedAccounts.length }}/{{ accounts.length }})
-          </n-button>
-          <n-button
-            v-if="state.authenticated && state.active_assignments > 0"
-            size="small"
-            type="error"
-            secondary
-            :disabled="busy"
-            @click="confirmStopAll"
-          >
-            <template #icon><n-icon><WarningOutline /></n-icon></template>
-            {{ t('overview.stopAll') }}
-          </n-button>
-          <n-button v-if="state.authenticated && accounts.length === 1" size="small" quaternary type="error" @click="confirmLogout">
-            <template #icon><n-icon><LogOutOutline /></n-icon></template>
-            {{ t('overview.logout') }}
-          </n-button>
-          <n-button v-else-if="!state.authenticated" size="small" type="primary" :loading="oauthLoading" @click="handleOAuthStart">
-            <template #icon><n-icon><LogInOutline /></n-icon></template>
-            {{ t('overview.oauthLogin') }}
-          </n-button>
-        </n-space>
-      </template>
-
-      <n-space vertical :size="14">
-        <div v-if="accounts.length > 0" class="acct-strip">
-          <div
-            v-for="acc in accounts"
-            :key="acc.id"
-            class="acct-pill"
-            @click="router.push({ name: 'accounts' })"
-          >
-            <n-tag :type="acc.runtime.authenticated ? 'success' : 'default'" size="tiny" round>
-              {{ acc.runtime.authenticated ? t('accounts.authed') : t('accounts.unauthed') }}
-            </n-tag>
-            <span class="acct-pill-name">{{ acc.name }}</span>
-            <span v-if="acc.email" class="acct-pill-sub mono">{{ acc.email }}</span>
-            <span class="acct-pill-bal">
-              {{ acc.runtime.cu_balance !== null && acc.runtime.cu_balance !== undefined ? `${acc.runtime.cu_balance.toFixed(2)} CU` : '--' }}
-            </span>
-          </div>
-        </div>
-
-        <n-alert v-if="oauthUrl" type="info" :title="t('overview.oauthTitle')">
-          <n-space vertical :size="8">
-            <a :href="oauthUrl" target="_blank" rel="noopener noreferrer" style="word-break: break-all">
-              {{ oauthUrl }}
-            </a>
-            <n-input-group>
-              <n-input v-model:value="oauthCode" :placeholder="t('overview.oauthPlaceholder')" @keyup.enter="handleOAuthSubmit" />
-              <n-button type="primary" :loading="oauthLoading" @click="handleOAuthSubmit">{{ t('overview.oauthSubmit') }}</n-button>
-            </n-input-group>
-          </n-space>
-        </n-alert>
-
-        <n-data-table
-          v-if="state.sessions_detail?.length"
-          :columns="sessionColumns"
-          :data="state.sessions_detail"
-          size="small"
-          :bordered="false"
-        />
-        <n-empty v-else :description="t('overview.noSessions')" size="small" />
-      </n-space>
+      <n-data-table
+        v-if="instances.length"
+        :columns="modelColumns"
+        :data="instances"
+        :row-key="(r: ModelInstance) => r.id"
+        size="small"
+        :bordered="false"
+        :scroll-x="960"
+      />
+      <n-empty v-else :description="t('overview.emptyModels')" style="padding: 28px 0" />
     </n-card>
 
     <!-- Multi-Model Integration Snippets Modal -->
-    <n-modal v-model:show="showSnippetModal" preset="card" :title="t('overview.snippetModalTitle')" style="max-width: 720px; width: 92vw">
+    <n-modal
+      v-model:show="showSnippetModal"
+      preset="card"
+      :title="t('overview.snippetModalTitle')"
+      style="max-width: 720px; width: 92vw"
+    >
       <n-space vertical :size="12">
         <n-grid cols="1 s:2" responsive="screen" :x-gap="12" :y-gap="8">
           <n-grid-item>
-            <n-select v-model:value="snippetModelAlias" :options="snippetModelOptions" size="small" :placeholder="t('keys.selectModel')" />
+            <n-select
+              v-model:value="snippetModelAlias"
+              :options="snippetModelOptions"
+              size="small"
+              :placeholder="t('keys.selectModel')"
+            />
           </n-grid-item>
           <n-grid-item>
             <n-select
@@ -717,25 +909,40 @@ async function copyText(val: string, label: string) {
           <n-tab-pane name="curl" tab="cURL">
             <n-space vertical>
               <pre class="snippet-pre mono">{{ curlSnippet }}</pre>
-              <n-button size="small" secondary @click="copyText(curlSnippet, 'cURL')">{{ t('common.copy') }} cURL</n-button>
+              <n-button size="small" secondary @click="copyText(curlSnippet, 'cURL')">
+                {{ t('common.copy') }} cURL
+              </n-button>
             </n-space>
           </n-tab-pane>
           <n-tab-pane name="python" tab="Python OpenAI SDK">
             <n-space vertical>
               <pre class="snippet-pre mono">{{ pythonSnippet }}</pre>
-              <n-button size="small" secondary @click="copyText(pythonSnippet, 'Python SDK')">{{ t('common.copy') }} Python</n-button>
+              <n-button size="small" secondary @click="copyText(pythonSnippet, 'Python SDK')">
+                {{ t('common.copy') }} Python
+              </n-button>
             </n-space>
           </n-tab-pane>
-          <n-tab-pane name="client" tab="Cherry Studio / Chatbox / OneAPI">
+          <n-tab-pane name="client" tab="Codex / Cherry Studio / Chatbox">
             <n-descriptions bordered :column="1" label-placement="left" size="small">
               <n-descriptions-item label="Base URL">
                 <span class="mono">{{ apiBaseUrl }}</span>
               </n-descriptions-item>
               <n-descriptions-item label="API Key">
-                <span class="mono">{{ effectiveSnippetKey || (requireApiKey ? '请先在「API Key 鉴权」创建密钥' : '任意填写（当前未开启强制鉴权）') }}</span>
+                <span class="mono">
+                  {{
+                    effectiveSnippetKey ||
+                    (requireApiKey
+                      ? locale === 'zh'
+                        ? '请先在「API 密钥鉴权」创建密钥'
+                        : 'Create an API key first'
+                      : locale === 'zh'
+                        ? '任意填写（当前未开启强制鉴权）'
+                        : 'Any value (auth disabled)')
+                  }}
+                </span>
               </n-descriptions-item>
               <n-descriptions-item label="Model ID">
-                <span class="mono">{{ effectiveSnippetModel }}（支持 /v1/models 自动发现全部已运行模型）</span>
+                <span class="mono">{{ effectiveSnippetModel }}</span>
               </n-descriptions-item>
             </n-descriptions>
           </n-tab-pane>
@@ -746,131 +953,222 @@ async function copyText(val: string, label: string) {
 </template>
 
 <style scoped>
-.model-card {
-  border: 1px solid rgba(128, 128, 128, 0.24);
-  border-radius: 12px;
-  padding: 14px;
+.acct-dist-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+}
+
+.acct-dist-row {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 128, 128, 0.16);
+  background: rgba(128, 128, 128, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.acct-dist-row:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.acct-dist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.acct-dist-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.acct-dist-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.acct-dist-email {
+  font-size: 12px;
+  opacity: 0.62;
+}
+
+.acct-dist-right {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.acct-dist-pct {
+  font-size: 11.5px;
+  opacity: 0.6;
+}
+
+.acct-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.14);
+  overflow: hidden;
+}
+
+.acct-bar-fill {
   height: 100%;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981 0%, #3b82f6 100%);
+  transition: width 0.3s ease;
 }
 
-.model-card.live {
-  border-color: rgba(24, 160, 88, 0.55);
-  box-shadow: 0 0 0 1px rgba(24, 160, 88, 0.2);
+.acct-dist-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.model-card-head {
+.sub-block {
+  border-top: 1px solid rgba(128, 128, 128, 0.14);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sub-block-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.72;
+}
+
+.compact-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.06);
+  font-size: 12.5px;
+  opacity: 0.72;
+}
+
+.gateway-url-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gateway-url-label {
+  font-size: 11.5px;
+  opacity: 0.7;
+}
+
+.gateway-url-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.model-card-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.model-card-title {
-  font-weight: 700;
-  font-size: 14.5px;
+.gateway-url-text {
+  font-size: 12.5px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.model-card-meta {
+.health-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
 }
 
-.meta-row {
+.health-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  justify-content: space-between;
+  padding: 9px 2px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+  font-size: 13px;
 }
 
-.meta-label {
-  opacity: 0.62;
-  flex-shrink: 0;
+.health-row:last-child {
+  border-bottom: none;
 }
 
-.meta-val {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.health-label {
+  opacity: 0.72;
 }
 
-.meta-code {
-  cursor: pointer;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: rgba(37, 99, 235, 0.12);
-  color: #3b82f6;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.model-card-actions {
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid rgba(128, 128, 128, 0.14);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.snippet-pre {
-  background: #0d1117;
-  color: #e6edf3;
-  padding: 12px 14px;
-  border-radius: 8px;
-  overflow-x: auto;
-  font-size: 12.5px;
-  line-height: 1.5;
-  margin: 0;
-}
-
-.acct-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.acct-pill {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.22);
-  cursor: pointer;
-  font-size: 12.5px;
-  transition: border-color 0.15s ease;
-}
-
-.acct-pill:hover {
-  border-color: #3b82f6;
-}
-
-.acct-pill-name {
+.health-val {
   font-weight: 600;
 }
 
-.acct-pill-sub {
-  opacity: 0.65;
-  font-size: 11.5px;
+:deep(.tbl-model-cell) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.acct-pill-bal {
-  font-weight: 700;
-  color: #18a058;
+:deep(.tbl-model-name) {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+:deep(.tbl-model-sub) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+:deep(.id-chip) {
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  background: rgba(37, 99, 235, 0.12);
+  color: #3b82f6;
+  flex-shrink: 0;
+}
+
+:deep(.repo-sub) {
+  font-size: 11.5px;
+  opacity: 0.58;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+:deep(.tbl-stack) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+:deep(.tbl-muted) {
+  font-size: 11.5px;
+  opacity: 0.62;
+}
+
+:deep(.tbl-err) {
+  font-size: 11.5px;
+  color: #ef4444;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

@@ -347,7 +347,11 @@ async function sendPrompt(overrideText?: string) {
           }
           const timings = chunk.timings
           if (timings?.predicted_per_second) {
-            assistantMsg.meta = `[${target.model_alias}] Decode ${Number(timings.predicted_per_second).toFixed(1)} t/s`
+            const spd = Number(timings.predicted_per_second).toFixed(1)
+            assistantMsg.meta =
+              locale.value === 'zh'
+                ? `[${target.model_alias}] 生成速度 ${spd} t/s`
+                : `[${target.model_alias}] Decode ${spd} t/s`
           }
           await scrollToBottom()
         } catch {
@@ -359,9 +363,15 @@ async function sendPrompt(overrideText?: string) {
     const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000)
     const parts: string[] = [`${target.model_alias}`, `${elapsedSec.toFixed(1)}s`]
     if (completionTokens > 0) {
-      parts.push(`${completionTokens} tok (${(completionTokens / elapsedSec).toFixed(1)} t/s)`)
+      parts.push(
+        locale.value === 'zh'
+          ? `输出 ${completionTokens} tokens（${(completionTokens / elapsedSec).toFixed(1)} t/s）`
+          : `${completionTokens} tok (${(completionTokens / elapsedSec).toFixed(1)} t/s)`
+      )
     }
-    if (totalTokens > 0) parts.push(`total ${totalTokens} tok`)
+    if (totalTokens > 0) {
+      parts.push(locale.value === 'zh' ? `总计 ${totalTokens} tokens` : `total ${totalTokens} tok`)
+    }
     if (finishReason === 'length') {
       parts.push(locale.value === 'zh' ? '已达 max_tokens 上限' : 'hit max_tokens')
     }
@@ -615,7 +625,7 @@ onBeforeUnmount(() => {
             <n-slider v-model:value="params.temperature" :min="0" :max="2" :step="0.05" />
           </n-form-item>
 
-          <n-form-item label="Top-P">
+          <n-form-item :label="t('chat.topP')">
             <n-slider v-model:value="params.topP" :min="0.1" :max="1" :step="0.05" />
           </n-form-item>
 

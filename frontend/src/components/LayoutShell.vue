@@ -22,7 +22,6 @@ import {
   busy,
   fetchStatus,
   initStore,
-  instances,
   isDark,
   loading,
   needsAdminToken,
@@ -52,18 +51,60 @@ function renderIcon(icon: any) {
   return () => h(NIcon, null, { default: () => h(icon) })
 }
 
-const menuOptions = computed<MenuOption[]>(() => [
-  { label: t('nav.overview'), key: 'overview', icon: renderIcon(SpeedometerOutline) },
-  { label: t('nav.accounts'), key: 'accounts', icon: renderIcon(PeopleOutline) },
-  { label: t('nav.deploy'), key: 'deploy', icon: renderIcon(CloudUploadOutline) },
-  { label: t('nav.keys'), key: 'keys', icon: renderIcon(KeyOutline) },
-  { label: t('nav.logs'), key: 'logs', icon: renderIcon(TerminalOutline) },
-  { label: t('nav.chat'), key: 'chat', icon: renderIcon(ChatbubblesOutline) },
-])
+const menuOptions = computed<MenuOption[]>(() => {
+  if (collapsed.value) {
+    return [
+      { label: t('nav.overview'), key: 'overview', icon: renderIcon(SpeedometerOutline) },
+      { label: t('nav.accounts'), key: 'accounts', icon: renderIcon(PeopleOutline) },
+      { label: t('nav.deploy'), key: 'deploy', icon: renderIcon(CloudUploadOutline) },
+      { label: t('nav.keys'), key: 'keys', icon: renderIcon(KeyOutline) },
+      { label: t('nav.logs'), key: 'logs', icon: renderIcon(TerminalOutline) },
+      { label: t('nav.chat'), key: 'chat', icon: renderIcon(ChatbubblesOutline) },
+    ]
+  }
+  return [
+    {
+      type: 'group',
+      label: t('nav.groupOverview'),
+      key: 'g-overview',
+      children: [
+        { label: t('nav.overview'), key: 'overview', icon: renderIcon(SpeedometerOutline) },
+      ],
+    },
+    {
+      type: 'group',
+      label: t('nav.groupCompute'),
+      key: 'g-compute',
+      children: [
+        { label: t('nav.accounts'), key: 'accounts', icon: renderIcon(PeopleOutline) },
+        { label: t('nav.deploy'), key: 'deploy', icon: renderIcon(CloudUploadOutline) },
+      ],
+    },
+    {
+      type: 'group',
+      label: t('nav.groupGateway'),
+      key: 'g-gateway',
+      children: [
+        { label: t('nav.keys'), key: 'keys', icon: renderIcon(KeyOutline) },
+        { label: t('nav.logs'), key: 'logs', icon: renderIcon(TerminalOutline) },
+        { label: t('nav.chat'), key: 'chat', icon: renderIcon(ChatbubblesOutline) },
+      ],
+    },
+  ]
+})
 
 const pageTitle = computed(() => {
   const titleKey = route.meta?.titleKey as string | undefined
   return titleKey ? t(titleKey) : t('nav.overview')
+})
+
+const statusDotClass = computed(() => {
+  const p = state.value?.phase || 'idle'
+  if (p === 'running') return 'online'
+  if (p === 'deploying' || p === 'starting') return 'busy'
+  if (p === 'paused' || p === 'stopping') return 'warn'
+  if (p === 'error') return 'error'
+  return 'idle'
 })
 
 function handleMenuSelect(key: string) {
@@ -130,30 +171,34 @@ onMounted(() => {
       bordered
       collapse-mode="width"
       :collapsed-width="64"
-      :width="226"
+      :width="232"
       :collapsed="collapsed"
       show-trigger
       @collapse="collapsed = true"
       @expand="collapsed = false"
     >
-      <div class="sider-brand">
-        <n-icon :size="24" color="#2563eb">
-          <HardwareChipOutline />
-        </n-icon>
+      <div class="sider-brand" @click="router.push({ name: 'overview' })">
+        <div class="brand-logo">
+          <n-icon :size="19" color="#ffffff">
+            <HardwareChipOutline />
+          </n-icon>
+        </div>
         <div v-if="!collapsed" class="sider-brand-text">
-          <div class="sider-title">Colab LLM Panel</div>
+          <div class="sider-title">Colab LLM</div>
           <div class="sider-sub">{{ t('layout.subtitle') }}</div>
         </div>
       </div>
 
-      <n-menu
-        :collapsed="collapsed"
-        :collapsed-width="64"
-        :collapsed-icon-size="20"
-        :options="menuOptions"
-        :value="activeKey"
-        @update:value="handleMenuSelect"
-      />
+      <div class="sider-menu-wrap">
+        <n-menu
+          :collapsed="collapsed"
+          :collapsed-width="64"
+          :collapsed-icon-size="19"
+          :options="menuOptions"
+          :value="activeKey"
+          @update:value="handleMenuSelect"
+        />
+      </div>
 
       <div v-if="!collapsed" class="sider-footer">
         <n-button secondary block size="small" @click="openStandaloneChat">
@@ -162,66 +207,42 @@ onMounted(() => {
           </template>
           {{ t('layout.openChat') }}
         </n-button>
-        <n-text depth="3" style="font-size: 11px; text-align: center">
-          {{ t('layout.adminPort') }} {{ snapshot?.ports.admin_port || 18091 }} ·
-          {{ t('layout.apiPort') }} {{ snapshot?.ports.api_port || 18092 }}
-        </n-text>
+        <div class="sider-ports mono">
+          {{ t('layout.adminPort') }} :{{ snapshot?.ports.admin_port || 18091 }} ·
+          {{ t('layout.apiPort') }} :{{ snapshot?.ports.api_port || 18092 }}
+        </div>
       </div>
     </n-layout-sider>
 
     <n-layout>
       <n-layout-header bordered class="topbar">
-        <n-space align="center" :size="10">
-          <n-text strong style="font-size: 15px">{{ pageTitle }}</n-text>
-          <n-tag v-if="state" :type="phaseMeta.type" size="small" round>
-            {{ phaseMeta.label }}
-          </n-tag>
-          <n-tag
-            v-if="instances.length"
-            :type="runningInstances.length > 0 ? 'success' : 'default'"
-            size="small"
-            round
-            :bordered="false"
-          >
-            {{ t('layout.activeModels', { running: runningInstances.length, total: instances.length }) }}
-          </n-tag>
-          <n-tag
-            v-if="state?.active_gpu"
-            type="info"
-            size="small"
-            round
-            :bordered="false"
-          >
-            GPU: {{ state.active_gpu }}
-          </n-tag>
-          <n-tag
-            v-else-if="state?.authenticated"
-            size="small"
-            round
-            :bordered="false"
-          >
-            {{ t('layout.noRunningGpu') }}
-          </n-tag>
-        </n-space>
+        <div class="topbar-left">
+          <span class="topbar-title">{{ pageTitle }}</span>
+          <div v-if="state" class="topbar-status-pill">
+            <span class="status-dot" :class="statusDotClass" />
+            <span>{{ phaseMeta.label }}</span>
+            <span v-if="runningInstances.length > 0" class="topbar-status-sep">·</span>
+            <span v-if="runningInstances.length > 0">{{ state.active_gpu || `${runningInstances.length} GPU` }}</span>
+          </div>
+        </div>
 
         <n-space align="center" :size="8">
-          <n-tag
-            v-if="accounts.length > 0"
-            size="small"
-            :type="authenticatedAccounts.length > 0 ? 'success' : 'default'"
-            :bordered="false"
-            style="cursor: pointer"
+          <div
+            v-if="state?.cu_balance !== null && state?.cu_balance !== undefined"
+            class="topbar-quota-pill tabular"
             @click="router.push({ name: 'accounts' })"
+            :title="t('nav.accounts')"
           >
-            {{ t('layout.accountsCount', { auth: authenticatedAccounts.length, total: accounts.length }) }}
-          </n-tag>
-          <n-tag v-if="state?.cu_balance !== null && state?.cu_balance !== undefined" size="small" :bordered="false">
-            {{ t('layout.balance', { bal: state.cu_balance.toFixed(1), rate: (state.cu_rate || 0).toFixed(2) }) }}
-          </n-tag>
+            <span class="quota-dot" :class="authenticatedAccounts.length > 0 ? 'on' : 'off'" />
+            <span>{{ t('layout.accountsCount', { auth: authenticatedAccounts.length, total: accounts.length }) }}</span>
+            <span class="topbar-status-sep">·</span>
+            <strong>{{ state.cu_balance.toFixed(1) }} CU</strong>
+            <span class="quota-rate">{{ (state.cu_rate || 0).toFixed(2) }} {{ t('common.cuPerHr') }}</span>
+          </div>
+
           <n-button
             size="small"
-            secondary
-            round
+            quaternary
             @click="toggleLocale"
             :title="t('layout.langToggle')"
           >
@@ -230,12 +251,27 @@ onMounted(() => {
             </template>
             {{ locale === 'zh' ? '中文' : 'EN' }}
           </n-button>
-          <n-button size="small" quaternary circle @click="handleRefresh" :disabled="busy" :title="t('layout.refresh')">
+
+          <n-button
+            size="small"
+            quaternary
+            circle
+            @click="handleRefresh"
+            :disabled="busy"
+            :title="t('layout.refresh')"
+          >
             <template #icon>
               <n-icon><RefreshOutline /></n-icon>
             </template>
           </n-button>
-          <n-button size="small" quaternary circle @click="toggleTheme" :title="t('layout.themeToggle')">
+
+          <n-button
+            size="small"
+            quaternary
+            circle
+            @click="toggleTheme"
+            :title="t('layout.themeToggle')"
+          >
             <template #icon>
               <n-icon>
                 <SunnyOutline v-if="isDark" />
@@ -249,8 +285,8 @@ onMounted(() => {
       <n-layout-content
         :content-style="
           route.name === 'chat'
-            ? 'padding: 0; height: calc(100vh - 56px); overflow: hidden;'
-            : 'padding: 20px; min-height: calc(100vh - 56px);'
+            ? 'padding: 0; height: calc(100vh - 58px); overflow: hidden;'
+            : 'padding: 22px 24px 28px; min-height: calc(100vh - 58px); max-width: 1480px; margin: 0 auto;'
         "
         :native-scrollbar="false"
       >
@@ -271,44 +307,134 @@ onMounted(() => {
 }
 
 .sider-brand {
-  height: 56px;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 16px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--n-border-color);
+}
+
+.brand-logo {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--n-border-color);
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.3);
 }
 
 .sider-brand-text {
   line-height: 1.2;
+  min-width: 0;
 }
 
 .sider-title {
   font-weight: 700;
   font-size: 14.5px;
+  letter-spacing: -0.01em;
 }
 
 .sider-sub {
   font-size: 11px;
-  opacity: 0.6;
+  opacity: 0.58;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sider-menu-wrap {
+  padding: 8px 4px 86px;
 }
 
 .sider-footer {
   position: absolute;
   bottom: 14px;
-  left: 12px;
-  right: 12px;
+  left: 14px;
+  right: 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.sider-ports {
+  font-size: 11px;
+  opacity: 0.55;
+  text-align: center;
+}
+
 .topbar {
-  height: 56px;
-  padding: 0 20px;
+  height: 58px;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.topbar-title {
+  font-weight: 700;
+  font-size: 15.5px;
+  letter-spacing: -0.01em;
+}
+
+.topbar-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(128, 128, 128, 0.1);
+}
+
+.topbar-status-sep {
+  opacity: 0.4;
+}
+
+.topbar-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.topbar-quota-pill:hover {
+  border-color: rgba(16, 185, 129, 0.48);
+}
+
+.quota-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.quota-dot.on {
+  background: #10b981;
+}
+
+.quota-dot.off {
+  background: #94a3b8;
+}
+
+.quota-rate {
+  opacity: 0.65;
 }
 </style>
