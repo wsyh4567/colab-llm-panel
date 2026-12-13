@@ -8,6 +8,7 @@ import {
   AddOutline,
   ArrowBackOutline,
   CopyOutline,
+  LanguageOutline,
   MoonOutline,
   OpenOutline,
   OptionsOutline,
@@ -18,7 +19,8 @@ import {
   TrashOutline,
 } from '@vicons/ionicons5'
 import { buildAuthHeaders } from '../api'
-import { form, isDark, phaseMeta, state, toggleTheme } from '../store'
+import { instances, isDark, phaseMetaFor, runningInstances, toggleTheme } from '../store'
+import { locale, t, toggleLocale } from '../i18n'
 
 interface ChatMessage {
   id: string
@@ -76,7 +78,7 @@ function loadSessions(): ChatSession[] {
 function createEmptySession(): ChatSession {
   return {
     id: `s_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    title: '新对话',
+    title: locale.value === 'zh' ? '新对话' : 'New Chat',
     createdAt: Date.now(),
     messages: [],
   }
@@ -99,6 +101,7 @@ function loadParams() {
 
 const sessions = ref<ChatSession[]>(loadSessions())
 const activeSessionId = ref<string>(sessions.value[0].id)
+const selectedChatInstanceId = ref<string>('')
 const inputText = ref('')
 const streaming = ref(false)
 const showParams = ref(false)
@@ -116,13 +119,42 @@ const activeSession = computed(
   () => sessions.value.find((s) => s.id === activeSessionId.value) || sessions.value[0]
 )
 
+const modelSwitcherOptions = computed(() =>
+  instances.value.map((i) => ({
+    label: `${i.name} (${i.model_alias}) · ${i.runtime.active_gpu || i.config.gpu} · ${phaseMetaFor(i.runtime.phase).label}`,
+    value: i.id,
+    disabled: !i.runtime.service_accepting_traffic,
+  }))
+)
+
+const activeChatInstance = computed(() => {
+  if (selectedChatInstanceId.value) {
+    const found = instances.value.find((i) => i.id === selectedChatInstanceId.value)
+    if (found) return found
+  }
+  return runningInstances.value[0] || instances.value[0] || null
+})
+
+const canSend = computed(() => Boolean(activeChatInstance.value?.runtime.service_accepting_traffic))
+
+watch(
+  [instances, runningInstances],
+  () => {
+    const cur = instances.value.find((i) => i.id === selectedChatInstanceId.value)
+    if (!cur || (!cur.runtime.service_accepting_traffic && runningInstances.value.length)) {
+      selectedChatInstanceId.value = runningInstances.value[0]?.id || instances.value[0]?.id || ''
+    }
+  },
+  { immediate: true }
+)
+
 watch(
   sessions,
   (val) => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(val.slice(0, 30)))
     } catch {
-      // ignore quota error
+      // ignore
     }
   },
   { deep: true }
@@ -183,7 +215,7 @@ function handleDeleteSession(id: string) {
 function handleClearCurrent() {
   if (streaming.value) stopGenerating()
   activeSession.value.messages = []
-  activeSession.value.title = '新对话'
+  activeSession.value.title = locale.value === 'zh' ? '新对话' : 'New Chat'
 }
 
 function stopGenerating() {
@@ -197,17 +229,22 @@ function stopGenerating() {
 async function copyMessage(text: string) {
   try {
     await navigator.clipboard.writeText(text)
-    message.success('已复制内容')
+    message.success(t('common.copied', { label: '' }))
   } catch {
-    message.error('复制失败')
+    message.error('Copy failed')
   }
 }
 
 async function sendPrompt(overrideText?: string) {
   const prompt = (overrideText ?? inputText.value).trim()
   if (!prompt || streaming.value) return
-  if (!state.value?.service_accepting_traffic) {
-    message.warning(`当前推理服务状态为「${phaseMeta.value.label}」，请先在控制台启动服务`)
+  const target = activeChatInstance.value
+  if (!target || !target.runtime.service_accepting_traffic) {
+    message.warning(
+      locale.value === 'zh'
+        ? '当前未选择运行中的模型，请先在控制台部署或启动模型'
+        : 'Please select a running model first'
+    )
     return
   }
 
@@ -230,7 +267,7 @@ async function sendPrompt(overrideText?: string) {
     role: 'assistant',
     content: '',
     reasoning: '',
-    meta: '生成中...',
+    meta: `[${target.model_alias}] ${locale.value === 'zh' ? '生成中...' : 'Generating...'}`,
   })
   sess.messages.push(assistantMsg)
   await scrollToBottom()
@@ -257,6 +294,8 @@ async function sendPrompt(overrideText?: string) {
       method: 'POST',
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
+        instance_id: target.id,
+        model: target.model_alias,
         messages: apiMessages,
         max_tokens: params.maxTokens,
         temperature: params.temperature,
@@ -272,7 +311,7 @@ async function sendPrompt(overrideText?: string) {
     }
 
     const reader = res.body?.getReader()
-    if (!reader) throw new Error('浏览器不支持流式读取')
+    if (!reader) throw new Error('Stream reader unavailable')
 
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
@@ -308,7 +347,7 @@ async function sendPrompt(overrideText?: string) {
           }
           const timings = chunk.timings
           if (timings?.predicted_per_second) {
-            assistantMsg.meta = `Decode ${Number(timings.predicted_per_second).toFixed(1)} t/s`
+            assistantMsg.meta = `[${target.model_alias}] Decode ${Number(timings.predicted_per_second).toFixed(1)} t/s`
           }
           await scrollToBottom()
         } catch {
@@ -318,19 +357,21 @@ async function sendPrompt(overrideText?: string) {
     }
 
     const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000)
-    const parts: string[] = [`耗时 ${elapsedSec.toFixed(1)}s`]
+    const parts: string[] = [`${target.model_alias}`, `${elapsedSec.toFixed(1)}s`]
     if (completionTokens > 0) {
-      parts.push(`生成 ${completionTokens} tok (${(completionTokens / elapsedSec).toFixed(1)} t/s)`)
+      parts.push(`${completionTokens} tok (${(completionTokens / elapsedSec).toFixed(1)} t/s)`)
     }
-    if (totalTokens > 0) parts.push(`总计 ${totalTokens} tok`)
-    if (finishReason === 'length') parts.push('已达 max_tokens 上限，可在右上角参数调大')
+    if (totalTokens > 0) parts.push(`total ${totalTokens} tok`)
+    if (finishReason === 'length') {
+      parts.push(locale.value === 'zh' ? '已达 max_tokens 上限' : 'hit max_tokens')
+    }
     assistantMsg.meta = parts.join(' · ')
   } catch (err: any) {
     if (err.name === 'AbortError') {
-      assistantMsg.meta = '已手动停止生成'
+      assistantMsg.meta = locale.value === 'zh' ? '已手动停止生成' : 'Stopped'
     } else {
-      assistantMsg.meta = '请求失败'
-      assistantMsg.content += `\n\n> **错误**：${err.message || String(err)}`
+      assistantMsg.meta = locale.value === 'zh' ? '请求失败' : 'Failed'
+      assistantMsg.content += `\n\n> **Error**: ${err.message || String(err)}`
     }
   } finally {
     streaming.value = false
@@ -359,10 +400,14 @@ function handleKeydown(e: KeyboardEvent) {
 }
 
 function openStandalone() {
-  window.open('/chat?standalone=1', '_blank', 'noopener,noreferrer')
+  const q = selectedChatInstanceId.value ? `&instance=${encodeURIComponent(selectedChatInstanceId.value)}` : ''
+  window.open(`/chat?standalone=1${q}`, '_blank', 'noopener,noreferrer')
 }
 
 onMounted(() => {
+  if (typeof route.query.instance === 'string' && instances.value.some((i) => i.id === route.query.instance)) {
+    selectedChatInstanceId.value = route.query.instance
+  }
   scrollToBottom()
 })
 
@@ -378,7 +423,7 @@ onBeforeUnmount(() => {
       <div class="sidebar-top">
         <n-button type="primary" block @click="handleNewSession">
           <template #icon><n-icon><AddOutline /></n-icon></template>
-          新建对话
+          {{ t('chat.newSession') }}
         </n-button>
       </div>
 
@@ -406,35 +451,47 @@ onBeforeUnmount(() => {
       <div class="sidebar-bottom">
         <n-button v-if="isStandalone" secondary block size="small" @click="router.push({ name: 'overview' })">
           <template #icon><n-icon><ArrowBackOutline /></n-icon></template>
-          返回管理控制台
+          {{ t('chat.backAdmin') }}
         </n-button>
         <n-button v-else secondary block size="small" @click="openStandalone">
           <template #icon><n-icon><OpenOutline /></n-icon></template>
-          独立全屏标签页打开
+          {{ t('chat.openStandalone') }}
         </n-button>
       </div>
     </aside>
 
     <!-- Main Chat Area -->
     <section class="chat-main">
-      <!-- Chat Header -->
+      <!-- Chat Header with Model Switcher -->
       <header class="chat-header">
-        <n-space align="center" :size="8">
-          <n-text strong style="font-size: 15px">独立流式对话工作台</n-text>
-          <n-tag v-if="state" :type="phaseMeta.type" size="small" round>{{ phaseMeta.label }}</n-tag>
-          <n-tag v-if="state?.active_gpu" type="info" size="small" round :bordered="false">
-            GPU: {{ state.active_gpu }}
+        <n-space align="center" :size="8" wrap>
+          <n-text strong style="font-size: 15px">{{ t('chat.title') }}</n-text>
+          <n-select
+            v-model:value="selectedChatInstanceId"
+            :options="modelSwitcherOptions"
+            size="small"
+            style="min-width: 260px; max-width: 380px"
+            :placeholder="t('chat.modelSelectPh')"
+          />
+          <n-tag v-if="activeChatInstance" :type="phaseMetaFor(activeChatInstance.runtime.phase).type" size="small" round>
+            {{ phaseMetaFor(activeChatInstance.runtime.phase).label }}
           </n-tag>
-          <n-tag size="small" :bordered="false">max_tokens: {{ params.maxTokens }}</n-tag>
+          <n-tag v-if="activeChatInstance" size="small" :bordered="false">
+            max_tokens: {{ params.maxTokens }}
+          </n-tag>
         </n-space>
 
         <n-space align="center" :size="8">
           <n-button size="small" secondary @click="showParams = true">
             <template #icon><n-icon><OptionsOutline /></n-icon></template>
-            对话参数
+            {{ t('chat.params') }}
           </n-button>
           <n-button size="small" quaternary @click="handleClearCurrent" :disabled="!activeSession.messages.length">
-            清空当前
+            {{ t('chat.clearCurrent') }}
+          </n-button>
+          <n-button v-if="isStandalone" size="small" secondary round @click="toggleLocale">
+            <template #icon><n-icon><LanguageOutline /></n-icon></template>
+            {{ locale === 'zh' ? '中文' : 'EN' }}
           </n-button>
           <n-button v-if="isStandalone" size="small" quaternary circle @click="toggleTheme">
             <template #icon>
@@ -450,10 +507,14 @@ onBeforeUnmount(() => {
       <!-- Messages Stream -->
       <div ref="messagesBoxRef" class="chat-messages">
         <div v-if="!activeSession.messages.length" class="chat-empty">
-          <n-empty description="直接开始多轮流式对话（默认 max_tokens = 4096，支持 Markdown / 代码高亮 / 思考链折叠）">
+          <n-empty :description="t('chat.emptyDesc')">
             <template #extra>
               <n-text depth="3" style="font-size: 12.5px">
-                当前连接：{{ form.hf_repo.split('/').pop() }} · 会话 {{ form.session }}
+                <template v-if="activeChatInstance">
+                  {{ activeChatInstance.name }} ({{ activeChatInstance.model_alias }}) ·
+                  {{ activeChatInstance.runtime.active_gpu || activeChatInstance.config.gpu }}
+                </template>
+                <template v-else>{{ t('chat.noRunningModel') }}</template>
               </n-text>
             </template>
           </n-empty>
@@ -472,7 +533,7 @@ onBeforeUnmount(() => {
 
             <template v-else>
               <details v-if="splitThinkContent(msg).reasoning" class="think-box">
-                <summary>深度思考过程</summary>
+                <summary>{{ t('chat.thinkProcess') }}</summary>
                 <div class="think-content">{{ splitThinkContent(msg).reasoning }}</div>
               </details>
 
@@ -486,7 +547,7 @@ onBeforeUnmount(() => {
                 <n-space :size="4">
                   <n-button size="tiny" quaternary @click="copyMessage(msg.content)">
                     <template #icon><n-icon><CopyOutline /></n-icon></template>
-                    复制
+                    {{ t('common.copy') }}
                   </n-button>
                   <n-button
                     v-if="msg.id === activeSession.messages[activeSession.messages.length - 1]?.id"
@@ -496,7 +557,7 @@ onBeforeUnmount(() => {
                     @click="handleRegenerate"
                   >
                     <template #icon><n-icon><RefreshOutline /></n-icon></template>
-                    重试
+                    {{ t('chat.retry') }}
                   </n-button>
                 </n-space>
               </div>
@@ -512,26 +573,27 @@ onBeforeUnmount(() => {
             v-model:value="inputText"
             type="textarea"
             :autosize="{ minRows: 2, maxRows: 6 }"
-            placeholder="输入消息...（Enter 发送，Shift + Enter 换行）"
+            :placeholder="t('chat.inputPh')"
             :disabled="streaming"
             @keydown="handleKeydown"
           />
           <div class="composer-actions">
             <n-text depth="3" style="font-size: 12px">
-              流式输出 · 最大生成 {{ params.maxTokens }} tokens · 温度 {{ params.temperature }}
+              {{ activeChatInstance ? activeChatInstance.model_alias : t('chat.noRunningModel') }} ·
+              max_tokens {{ params.maxTokens }} · T={{ params.temperature }}
             </n-text>
             <n-button v-if="streaming" type="error" @click="stopGenerating">
               <template #icon><n-icon><StopCircleOutline /></n-icon></template>
-              停止生成
+              {{ t('chat.stop') }}
             </n-button>
             <n-button
               v-else
               type="primary"
-              :disabled="!inputText.trim() || !state?.service_accepting_traffic"
+              :disabled="!inputText.trim() || !canSend"
               @click="sendPrompt()"
             >
               <template #icon><n-icon><SendOutline /></n-icon></template>
-              发送
+              {{ t('chat.send') }}
             </n-button>
           </div>
         </div>
@@ -540,16 +602,16 @@ onBeforeUnmount(() => {
 
     <!-- Parameters Drawer -->
     <n-drawer v-model:show="showParams" :width="360" placement="right">
-      <n-drawer-content title="独立对话参数设置" closable>
+      <n-drawer-content :title="t('chat.drawerTitle')" closable>
         <n-form label-placement="top">
-          <n-form-item label="单次最大生成 Token 数 (max_tokens)">
+          <n-form-item :label="t('chat.maxTokens')">
             <n-space vertical style="width: 100%">
               <n-slider v-model:value="params.maxTokens" :min="256" :max="16384" :step="256" />
               <n-input-number v-model:value="params.maxTokens" :min="256" :max="32768" :step="256" style="width: 100%" />
             </n-space>
           </n-form-item>
 
-          <n-form-item label="采样温度 (temperature)">
+          <n-form-item :label="t('chat.temperature')">
             <n-slider v-model:value="params.temperature" :min="0" :max="2" :step="0.05" />
           </n-form-item>
 
@@ -557,13 +619,8 @@ onBeforeUnmount(() => {
             <n-slider v-model:value="params.topP" :min="0.1" :max="1" :step="0.05" />
           </n-form-item>
 
-          <n-form-item label="System Prompt（系统提示词）">
-            <n-input
-              v-model:value="params.systemPrompt"
-              type="textarea"
-              :rows="5"
-              placeholder="可选：设定角色或输出格式..."
-            />
+          <n-form-item :label="t('chat.systemPrompt')">
+            <n-input v-model:value="params.systemPrompt" type="textarea" :rows="5" placeholder="..." />
           </n-form-item>
         </n-form>
       </n-drawer-content>
@@ -643,14 +700,15 @@ onBeforeUnmount(() => {
 }
 
 .chat-header {
-  height: 52px;
+  min-height: 52px;
   flex-shrink: 0;
-  padding: 0 18px;
+  padding: 6px 18px;
   border-bottom: 1px solid rgba(128, 128, 128, 0.2);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .chat-messages {

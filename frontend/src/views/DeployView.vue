@@ -1,36 +1,127 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useDialog, useMessage, type DataTableColumns, type SelectGroupOption, type SelectOption } from 'naive-ui'
 import {
+  AddOutline,
   RefreshOutline,
   RocketOutline,
   SaveOutline,
   SearchOutline,
   SwapHorizontalOutline,
+  TrashOutline,
 } from '@vicons/ionicons5'
-import { api, type HfInspectResult } from '../api'
+import { api, type DeployConfig, type HfInspectResult, type ModelInstance } from '../api'
 import {
+  applySnapshot,
   busy,
   ctxPresets,
   fetchStatus,
-  form,
   gpuPresets,
-  isBusyPhase,
+  instances,
+  isInstanceBusy,
   modelPresets,
+  phaseMetaFor,
   quantOptions,
-  snapshot,
+  selectedInstance,
+  selectedInstanceId,
   state,
 } from '../store'
+import { locale, t } from '../i18n'
 
+const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const dialog = useDialog()
 
 const checkingGpus = ref(false)
 const inspectingRepo = ref(false)
 const inspectModalOpen = ref(false)
 const inspectData = ref<HfInspectResult | null>(null)
+const isCreatingNew = ref(false)
 
+const editMeta = reactive({
+  name: '',
+  model_alias: '',
+})
+
+const editCfg = reactive<DeployConfig>({
+  session: 'colab-llm',
+  gpu: 'L4',
+  hf_repo: 'unsloth/Qwen4-35B-A3B-GGUF',
+  quant: 'auto',
+  ctx_size: 'auto',
+  n_cpu_moe: 'auto',
+  ngram_on_gpu: 'auto',
+  thinking: 'off',
+  enable_vision: false,
+  enable_mtp: true,
+  api_key: '',
+  hf_token: '',
+  idle_stop_minutes: 0,
+})
+
+function loadInstanceIntoEditor(inst: ModelInstance | null) {
+  if (!inst) return
+  isCreatingNew.value = false
+  selectedInstanceId.value = inst.id
+  editMeta.name = inst.name
+  editMeta.model_alias = inst.model_alias
+  Object.assign(editCfg, inst.config)
+}
+
+function startNewInstanceDraft() {
+  isCreatingNew.value = true
+  const nextNum = instances.value.length + 1
+  const preset = modelPresets.value[Math.min(nextNum - 1, modelPresets.value.length - 1)] || modelPresets.value[0]
+  const repo = preset?.repo || 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF'
+  const baseName = repo.split('/').pop()?.replace(/-?gguf$/i, '') || `model-${nextNum}`
+  editMeta.name = baseName
+  editMeta.model_alias = baseName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+  Object.assign(editCfg, {
+    session: `colab-llm-${nextNum}`,
+    gpu: 'L4',
+    hf_repo: repo,
+    quant: 'auto',
+    ctx_size: 'auto',
+    n_cpu_moe: 'auto',
+    ngram_on_gpu: 'auto',
+    thinking: 'off',
+    enable_vision: false,
+    enable_mtp: true,
+    api_key: '',
+    hf_token: '',
+    idle_stop_minutes: 0,
+  })
+}
+
+watch(
+  () => editCfg.hf_repo,
+  (repo) => {
+    if (!isCreatingNew.value || !repo) return
+    const base = repo.split('/').pop()?.replace(/-?gguf$/i, '') || ''
+    if (base) {
+      editMeta.name = base
+      editMeta.model_alias = base.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+    }
+  }
+)
+
+onMounted(() => {
+  if (route.query.new === '1') {
+    startNewInstanceDraft()
+  } else if (typeof route.query.instance === 'string') {
+    const found = instances.value.find((i) => i.id === route.query.instance)
+    loadInstanceIntoEditor(found || selectedInstance.value)
+  } else if (selectedInstance.value) {
+    loadInstanceIntoEditor(selectedInstance.value)
+  } else {
+    startNewInstanceDraft()
+  }
+})
+
+const currentInst = computed(() => (isCreatingNew.value ? null : selectedInstance.value))
+const currentBusy = computed(() => isInstanceBusy(currentInst.value))
 const gpuAvailability = computed(() => state.value?.gpu_availability || {})
 
 function isGpuAvailable(key: string): boolean {
@@ -41,16 +132,16 @@ function isGpuAvailable(key: string): boolean {
 
 function gpuReason(key: string): string {
   const info = gpuAvailability.value[key]
-  if (!info) return state.value?.authenticated ? '待检测' : '请先登录 Colab'
+  if (!info) return state.value?.authenticated ? (locale.value === 'zh' ? '待检测' : 'Pending') : (locale.value === 'zh' ? '请先登录 Colab' : 'Login required')
   return info.reason
 }
 
 function selectGpu(key: string) {
   if (!isGpuAvailable(key)) {
-    message.warning(`${key} 当前不可用：${gpuReason(key)}`)
+    message.warning(`${key}: ${gpuReason(key)}`)
     return
   }
-  form.gpu = key
+  editCfg.gpu = key
 }
 
 const availableGpuCount = computed(() => {
@@ -60,18 +151,14 @@ const availableGpuCount = computed(() => {
 })
 
 const gpuMismatch = computed(() => {
-  const runningGpu = state.value?.active_gpu
-  return Boolean(runningGpu && runningGpu.toUpperCase() !== form.gpu.toUpperCase())
+  const runningGpu = currentInst.value?.runtime.active_gpu
+  return Boolean(runningGpu && runningGpu.toUpperCase() !== editCfg.gpu.toUpperCase())
 })
 
 const quantSelectOptions = computed(() =>
-  quantOptions.value.map((q) => ({
-    label: `${q.label} — ${q.size}`,
-    value: q.id,
-  }))
+  quantOptions.value.map((q) => ({ label: `${q.label} — ${q.size}`, value: q.id }))
 )
 
-// Grouped model presets + supports typing any custom HF repo (tag + filterable)
 const modelSelectOptions = computed<Array<SelectGroupOption | SelectOption>>(() => {
   const groups = new Map<string, SelectOption[]>()
   for (const m of modelPresets.value) {
@@ -92,49 +179,57 @@ const ctxSelectOptions = computed<SelectOption[]>(() =>
   ctxPresets.value.map((c) => ({ label: c.label, value: c.value }))
 )
 
-const ngramOptions = [
-  { label: 'auto（G4/80G 锁显存，L4/T4 放内存）', value: 'auto' },
-  { label: '强制全进显存（推荐 G4 96GB）', value: '1' },
-  { label: '强制卸载到 CPU/mmap（省显存）', value: '0' },
-]
+const ngramOptions = computed(() =>
+  locale.value === 'zh'
+    ? [
+        { label: 'auto（G4/80G 锁显存，L4/T4 放内存）', value: 'auto' },
+        { label: '强制全进显存（推荐 G4 96GB）', value: '1' },
+        { label: '强制卸载到 CPU/mmap（省显存）', value: '0' },
+      ]
+    : [
+        { label: 'auto (VRAM on G4/80G, mmap on L4/T4)', value: 'auto' },
+        { label: 'Force in VRAM (G4 96GB)', value: '1' },
+        { label: 'Force CPU/mmap (save VRAM)', value: '0' },
+      ]
+)
 
-const thinkingOptions = [
-  { label: 'off（关闭深度思考，响应更快）', value: 'off' },
-  { label: 'on（开启深度思考链 <think>）', value: 'on' },
-]
+const thinkingOptions = computed(() =>
+  locale.value === 'zh'
+    ? [
+        { label: 'off（关闭深度思考，响应更快）', value: 'off' },
+        { label: 'on（开启深度思考链 <think>）', value: 'on' },
+      ]
+    : [
+        { label: 'off (faster response)', value: 'off' },
+        { label: 'on (enable <think> chain)', value: 'on' },
+      ]
+)
 
 const inspectColumns: DataTableColumns<{ path: string; size_gb: number }> = [
-  { title: 'GGUF 文件路径', key: 'path', ellipsis: { tooltip: true } },
-  {
-    title: '体积 (GB)',
-    key: 'size_gb',
-    width: 110,
-    sorter: (a, b) => a.size_gb - b.size_gb,
-  },
+  { title: 'GGUF Path', key: 'path', ellipsis: { tooltip: true } },
+  { title: 'Size (GB)', key: 'size_gb', width: 110, sorter: (a, b) => a.size_gb - b.size_gb },
 ]
 
 async function handleCheckGpus() {
   checkingGpus.value = true
   try {
-    snapshot.value = await api.checkGpus()
-    message.success(
-      `可用 GPU 检测完成：${availableGpuCount.value.ok}/${availableGpuCount.value.total} 款显卡可用`
-    )
+    applySnapshot(await api.checkGpus(), false)
+    message.success(`${availableGpuCount.value.ok}/${availableGpuCount.value.total}`)
   } catch (err: any) {
-    message.error(err.message || '检测可用 GPU 失败')
+    message.error(err.message || 'Check failed')
   } finally {
     checkingGpus.value = false
   }
 }
 
 async function handleInspectRepo() {
-  if (!form.hf_repo.trim()) return
+  if (!editCfg.hf_repo.trim()) return
   inspectingRepo.value = true
   try {
-    inspectData.value = await api.inspectHfRepo(form.hf_repo.trim())
+    inspectData.value = await api.inspectHfRepo(editCfg.hf_repo.trim())
     inspectModalOpen.value = true
   } catch (err: any) {
-    message.error(err.message || '探测仓库失败')
+    message.error(err.message || 'Inspect failed')
   } finally {
     inspectingRepo.value = false
   }
@@ -143,87 +238,194 @@ async function handleInspectRepo() {
 async function handleSave() {
   busy.value = true
   try {
-    snapshot.value = await api.saveConfig({ ...form })
-    message.success('配置已保存')
+    if (isCreatingNew.value || !currentInst.value) {
+      const res = await api.createInstance({
+        name: editMeta.name,
+        model_alias: editMeta.model_alias,
+        config: { ...editCfg },
+        auto_deploy: false,
+      })
+      applySnapshot(res.snapshot, false)
+      loadInstanceIntoEditor(res.instance)
+      message.success(locale.value === 'zh' ? `已创建模型实例「${res.instance.name}」` : `Created ${res.instance.name}`)
+    } else {
+      const res = await api.updateInstance(currentInst.value.id, {
+        name: editMeta.name,
+        model_alias: editMeta.model_alias,
+        config: { ...editCfg },
+      })
+      applySnapshot(res.snapshot, false)
+      loadInstanceIntoEditor(res.instance)
+      message.success(locale.value === 'zh' ? '模型实例配置已保存' : 'Configuration saved')
+    }
   } catch (err: any) {
-    message.error(err.message || '保存失败')
+    message.error(err.message || 'Save failed')
   } finally {
     busy.value = false
   }
 }
 
 async function handleDeploy(recreateVm: boolean) {
-  if (!isGpuAvailable(form.gpu)) {
-    message.error(`目标显卡 ${form.gpu} 不可用：${gpuReason(form.gpu)}`)
+  if (!isGpuAvailable(editCfg.gpu)) {
+    message.error(`${editCfg.gpu}: ${gpuReason(editCfg.gpu)}`)
     return
   }
   busy.value = true
   try {
-    await api.deploy({ ...form }, recreateVm)
+    let targetId = currentInst.value?.id || ''
+    if (isCreatingNew.value || !targetId) {
+      const created = await api.createInstance({
+        name: editMeta.name,
+        model_alias: editMeta.model_alias,
+        config: { ...editCfg },
+        auto_deploy: true,
+      })
+      applySnapshot(created.snapshot, false)
+      loadInstanceIntoEditor(created.instance)
+      targetId = created.instance.id
+    } else {
+      await api.deployInstance(targetId, {
+        name: editMeta.name,
+        model_alias: editMeta.model_alias,
+        config: { ...editCfg },
+        recreate_vm: recreateVm,
+      })
+      await fetchStatus(false, false)
+    }
     message.success(
-      recreateVm
-        ? `已触发重建部署：正在销毁旧卡并申请 ${form.gpu}，请查看实时日志！`
-        : '已触发部署任务，正在复用会话并加载模型...'
+      locale.value === 'zh'
+        ? `已触发模型部署（GPU=${editCfg.gpu}），跳转到实时日志查看进度`
+        : `Deployment started (GPU=${editCfg.gpu})`
     )
-    await fetchStatus(false, false)
-    router.push({ name: 'logs' })
+    router.push({ name: 'logs', query: { instance: targetId } })
   } catch (err: any) {
-    message.error(err.message || '触发部署失败')
+    message.error(err.message || 'Deploy failed')
   } finally {
     busy.value = false
   }
+}
+
+function confirmDeleteInstance() {
+  if (!currentInst.value) return
+  const inst = currentInst.value
+  dialog.error({
+    title: locale.value === 'zh' ? `删除模型实例「${inst.name}」？` : `Delete "${inst.name}"?`,
+    content:
+      locale.value === 'zh'
+        ? `如果该实例正在运行，将先释放其 Colab 会话「${inst.config.session}」再移除配置。`
+        : `Stops Colab session "${inst.config.session}" if active and deletes this model instance.`,
+    positiveText: t('common.delete'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      busy.value = true
+      try {
+        const snap = await api.deleteInstance(inst.id)
+        applySnapshot(snap, false)
+        if (snap.instances.length) {
+          loadInstanceIntoEditor(snap.instances[0])
+        } else {
+          startNewInstanceDraft()
+        }
+        message.success(locale.value === 'zh' ? '模型实例已删除' : 'Instance deleted')
+      } catch (err: any) {
+        message.error(err.message || 'Delete failed')
+      } finally {
+        busy.value = false
+      }
+    },
+  })
 }
 </script>
 
 <template>
   <n-space vertical :size="16" v-if="state">
-    <n-alert v-if="gpuMismatch" type="warning" title="检测到目标显卡与当前云端显卡不一致">
-      当前云端正在运行的是 <strong>{{ state.active_gpu }}</strong>，你选择了 <strong>{{ form.gpu }}</strong>。
-      要真正切换到 <strong>{{ form.gpu }}</strong>，请点击下方
-      <strong>「切换 GPU 重建并部署」</strong>；直接点「复用会话部署」仍会留在 {{ state.active_gpu }} 上。
+    <!-- Multi-Instance Switcher Bar -->
+    <n-card size="small" :title="t('deploy.instancesBar')">
+      <template #header-extra>
+        <n-space :size="8">
+          <n-button size="small" type="primary" secondary @click="startNewInstanceDraft">
+            <template #icon><n-icon><AddOutline /></n-icon></template>
+            {{ t('deploy.addInstance') }}
+          </n-button>
+          <n-button
+            v-if="currentInst"
+            size="small"
+            type="error"
+            quaternary
+            :disabled="busy"
+            @click="confirmDeleteInstance"
+          >
+            <template #icon><n-icon><TrashOutline /></n-icon></template>
+            {{ t('deploy.deleteInstance') }}
+          </n-button>
+        </n-space>
+      </template>
+
+      <div class="inst-bar">
+        <div
+          v-for="inst in instances"
+          :key="inst.id"
+          class="inst-pill"
+          :class="{ active: !isCreatingNew && selectedInstanceId === inst.id }"
+          @click="loadInstanceIntoEditor(inst)"
+        >
+          <span class="inst-pill-name">{{ inst.name }}</span>
+          <n-tag :type="phaseMetaFor(inst.runtime.phase).type" size="tiny" round>
+            {{ phaseMetaFor(inst.runtime.phase).label }}
+          </n-tag>
+          <n-tag size="tiny" :bordered="false">{{ inst.runtime.active_gpu || inst.config.gpu }}</n-tag>
+        </div>
+
+        <div v-if="isCreatingNew" class="inst-pill active draft">
+          <span class="inst-pill-name">+ {{ editMeta.name || t('deploy.addInstance') }}</span>
+          <n-tag type="info" size="tiny" round>{{ locale === 'zh' ? '新建草稿' : 'New Draft' }}</n-tag>
+        </div>
+      </div>
+    </n-card>
+
+    <n-alert v-if="gpuMismatch && currentInst" type="warning" :title="t('deploy.mismatchTitle')">
+      {{ currentInst.name }}: {{ currentInst.runtime.active_gpu }} → {{ editCfg.gpu }}
     </n-alert>
 
-    <!-- 1. GPU Matrix with Auto-Detection & Unavailable Grayout -->
+    <!-- 1. GPU Matrix -->
     <n-card size="medium">
       <template #header>
         <n-space align="center" :size="10">
-          <span>1. 选择 Colab GPU 规格</span>
+          <span>{{ t('deploy.gpuSection') }}</span>
           <n-tag size="small" :type="availableGpuCount.ok > 0 ? 'success' : 'default'" :bordered="false" round>
-            可用 {{ availableGpuCount.ok }} / {{ availableGpuCount.total }}
+            {{ t('deploy.availableCount', availableGpuCount) }}
           </n-tag>
-          <n-text v-if="state.gpu_checked_at" depth="3" style="font-size: 12px">
-            检测于 {{ state.gpu_checked_at.split(' ')[1] || state.gpu_checked_at }}
-          </n-text>
         </n-space>
       </template>
 
       <template #header-extra>
-        <n-space :size="8">
+        <n-space :size="8" wrap>
           <n-button size="small" secondary :loading="checkingGpus" @click="handleCheckGpus">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
-            自动检测可用 GPU
+            {{ t('deploy.checkGpus') }}
           </n-button>
           <n-button size="small" :disabled="busy" @click="handleSave">
             <template #icon><n-icon><SaveOutline /></n-icon></template>
-            仅保存配置
+            {{ t('deploy.saveOnly') }}
           </n-button>
           <n-button
             size="small"
             type="primary"
-            :disabled="busy || isBusyPhase || !state.authenticated"
+            :disabled="busy || currentBusy || !state.authenticated"
             @click="handleDeploy(false)"
           >
             <template #icon><n-icon><RocketOutline /></n-icon></template>
-            部署模型 (复用会话)
+            {{ t('deploy.deployReuse') }}
           </n-button>
           <n-button
+            v-if="!isCreatingNew"
             size="small"
             :type="gpuMismatch ? 'warning' : 'info'"
-            :disabled="busy || isBusyPhase || !state.authenticated || !isGpuAvailable(form.gpu)"
+            :disabled="busy || currentBusy || !state.authenticated || !isGpuAvailable(editCfg.gpu)"
             @click="handleDeploy(true)"
           >
             <template #icon><n-icon><SwapHorizontalOutline /></n-icon></template>
-            切换 GPU 重建并部署
+            {{ t('deploy.deployRecreate') }}
           </n-button>
         </n-space>
       </template>
@@ -233,7 +435,7 @@ async function handleDeploy(recreateVm: boolean) {
           <div
             class="gpu-tile"
             :class="{
-              selected: form.gpu === key && isGpuAvailable(String(key)),
+              selected: editCfg.gpu === key && isGpuAvailable(String(key)),
               disabled: !isGpuAvailable(String(key)),
             }"
             :title="!isGpuAvailable(String(key)) ? gpuReason(String(key)) : preset.note"
@@ -242,143 +444,148 @@ async function handleDeploy(recreateVm: boolean) {
             <div class="gpu-tile-head">
               <span class="gpu-tile-name">{{ key }} · {{ preset.vram_gb }}GB</span>
               <n-tag
-                v-if="state.active_gpu && state.active_gpu.toUpperCase() === String(key).toUpperCase()"
+                v-if="currentInst?.runtime.active_gpu && currentInst.runtime.active_gpu.toUpperCase() === String(key).toUpperCase()"
                 type="success"
                 size="tiny"
                 round
               >
-                当前运行
+                {{ t('deploy.gpuRunning') }}
               </n-tag>
-              <n-tag
-                v-else-if="!isGpuAvailable(String(key))"
-                type="default"
-                size="tiny"
-                round
-              >
-                不可用
+              <n-tag v-else-if="!isGpuAvailable(String(key))" type="default" size="tiny" round>
+                {{ t('deploy.gpuUnavailable') }}
               </n-tag>
-              <n-tag
-                v-else
-                type="info"
-                size="tiny"
-                :bordered="false"
-                round
-              >
-                可用
+              <n-tag v-else type="info" size="tiny" :bordered="false" round>
+                {{ t('deploy.gpuAvailable') }}
               </n-tag>
             </div>
-            <div class="gpu-tile-sub">
-              ~{{ preset.est_cu_hr }} CU/hr · 8h 耗 {{ (preset.est_cu_hr * 8).toFixed(0) }} CU
-            </div>
-            <div class="gpu-tile-sub">推荐：{{ preset.recommended_quant }}</div>
-            <div class="gpu-tile-note">
-              {{ isGpuAvailable(String(key)) ? preset.note : gpuReason(String(key)) }}
-            </div>
+            <div class="gpu-tile-sub">~{{ preset.est_cu_hr }} CU/hr · 8h ≈ {{ (preset.est_cu_hr * 8).toFixed(0) }} CU</div>
+            <div class="gpu-tile-sub">{{ preset.recommended_quant }}</div>
+            <div class="gpu-tile-note">{{ isGpuAvailable(String(key)) ? preset.note : gpuReason(String(key)) }}</div>
           </div>
         </n-grid-item>
       </n-grid>
     </n-card>
 
     <!-- 2. Model & Runtime Parameters -->
-    <n-card title="2. 模型仓库（预置 + 手动输入）与参数配置" size="medium">
-      <n-form label-placement="top" :model="form">
+    <n-card :title="t('deploy.modelSection')" size="medium">
+      <n-form label-placement="top">
+        <n-grid cols="1 m:3" responsive="screen" :x-gap="16">
+          <n-form-item-gi :label="t('deploy.instanceName')">
+            <n-input v-model:value="editMeta.name" placeholder="Qwen4-35B-A3B" />
+          </n-form-item-gi>
+
+          <n-form-item-gi :label="t('deploy.modelAlias')">
+            <n-input v-model:value="editMeta.model_alias" placeholder="qwen4-35b-a3b" />
+          </n-form-item-gi>
+
+          <n-form-item-gi :label="t('deploy.sessionName')">
+            <n-input v-model:value="editCfg.session" placeholder="colab-llm-2" />
+          </n-form-item-gi>
+        </n-grid>
+
         <n-grid cols="1 m:2" responsive="screen" :x-gap="16">
-          <n-form-item-gi :span="2" label="Hugging Face 模型仓库（支持下拉选预置主流模型，也可直接键入自定义 owner/repo 后回车）">
+          <n-form-item-gi :span="2" :label="t('deploy.hfRepo')">
             <n-input-group>
               <n-select
-                v-model:value="form.hf_repo"
+                v-model:value="editCfg.hf_repo"
                 :options="modelSelectOptions"
                 filterable
                 tag
-                placeholder="选择预置开源/量化模型，或直接输入 Hugging Face 仓库名"
+                placeholder="owner/repo"
               />
               <n-button secondary :loading="inspectingRepo" @click="handleInspectRepo">
                 <template #icon><n-icon><SearchOutline /></n-icon></template>
-                探测仓库 GGUF
+                {{ t('deploy.inspectRepo') }}
               </n-button>
             </n-input-group>
           </n-form-item-gi>
 
-          <n-form-item-gi label="Colab 会话名">
-            <n-input v-model:value="form.session" placeholder="colab-llm" />
+          <n-form-item-gi :label="t('deploy.quant')">
+            <n-select v-model:value="editCfg.quant" :options="quantSelectOptions" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="量化档位（自动按仓库实际 GGUF 智能回退匹配）">
-            <n-select v-model:value="form.quant" :options="quantSelectOptions" />
+          <n-form-item-gi :label="t('deploy.ctxSize')">
+            <n-select v-model:value="editCfg.ctx_size" :options="ctxSelectOptions" filterable tag />
           </n-form-item-gi>
 
-          <n-form-item-gi label="上下文窗口（支持选预设，也可直接键入自定义数值）">
-            <n-select
-              v-model:value="form.ctx_size"
-              :options="ctxSelectOptions"
-              filterable
-              tag
-              placeholder="选择预设上下文窗口或输入数值"
-            />
+          <n-form-item-gi :label="t('deploy.nCpuMoe')">
+            <n-input v-model:value="editCfg.n_cpu_moe" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="CPU MoE 卸载层数 (auto / 0 / 2 / 14)">
-            <n-input v-model:value="form.n_cpu_moe" />
+          <n-form-item-gi :label="t('deploy.ngram')">
+            <n-select v-model:value="editCfg.ngram_on_gpu" :options="ngramOptions" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="n-gram 词表显存策略（仅 Qwen4 生效）">
-            <n-select v-model:value="form.ngram_on_gpu" :options="ngramOptions" />
+          <n-form-item-gi :label="t('deploy.thinking')">
+            <n-select v-model:value="editCfg.thinking" :options="thinkingOptions" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="深度思考模式 (--reasoning)">
-            <n-select v-model:value="form.thinking" :options="thinkingOptions" />
+          <n-form-item-gi :label="t('deploy.idleStop')">
+            <n-input-number v-model:value="editCfg.idle_stop_minutes" :min="0" :step="10" style="width: 100%" />
           </n-form-item-gi>
 
-          <n-form-item-gi label="独立 OpenAI API 鉴权 Key（留空不校验）">
-            <n-input
-              v-model:value="form.api_key"
-              type="password"
-              show-password-on="click"
-              placeholder="sk-..."
-            />
-          </n-form-item-gi>
-
-          <n-form-item-gi label="空闲自动释放 GPU（分钟，0 = 关闭）">
-            <n-input-number v-model:value="form.idle_stop_minutes" :min="0" :step="10" style="width: 100%" />
+          <n-form-item-gi :span="2" :label="t('deploy.hfToken')">
+            <n-input v-model:value="editCfg.hf_token" type="password" show-password-on="click" placeholder="hf_..." />
           </n-form-item-gi>
         </n-grid>
 
-        <n-space :size="24" style="margin-top: 6px">
+        <n-space :size="24" style="margin-top: 6px" wrap>
           <n-space align="center">
-            <n-switch v-model:value="form.enable_mtp" />
-            <span>启用 MTP 投机解码加速（Qwen4 自动生效）</span>
+            <n-switch v-model:value="editCfg.enable_mtp" />
+            <span>{{ t('deploy.enableMtp') }}</span>
           </n-space>
           <n-space align="center">
-            <n-switch v-model:value="form.enable_vision" />
-            <span>加载视觉多模态投影 (mmproj)</span>
+            <n-switch v-model:value="editCfg.enable_vision" />
+            <span>{{ t('deploy.enableVision') }}</span>
           </n-space>
         </n-space>
       </n-form>
     </n-card>
 
-    <!-- HF Repository GGUF Inspector Modal -->
+    <!-- HF GGUF Inspector Modal -->
     <n-modal
       v-model:show="inspectModalOpen"
       preset="card"
-      :title="`仓库 GGUF 文件列表 — ${inspectData?.repo || ''}`"
+      :title="`GGUF — ${inspectData?.repo || ''}`"
       style="max-width: 760px; width: 92vw"
     >
-      <n-space vertical :size="10">
-        <n-text depth="3">
-          共检测到 <strong>{{ inspectData?.count || 0 }}</strong> 个 `.gguf` 文件（部署时会自动按选定量化档位或智能回退下载）：
-        </n-text>
-        <n-data-table
-          :columns="inspectColumns"
-          :data="inspectData?.files || []"
-          size="small"
-          :max-height="380"
-        />
-      </n-space>
+      <n-data-table :columns="inspectColumns" :data="inspectData?.files || []" size="small" :max-height="380" />
     </n-modal>
   </n-space>
 </template>
 
 <style scoped>
+.inst-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.inst-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1.5px solid rgba(128, 128, 128, 0.28);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.inst-pill:hover {
+  border-color: #3b82f6;
+}
+
+.inst-pill.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.inst-pill-name {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
 .gpu-tile {
   border: 1.5px solid rgba(128, 128, 128, 0.28);
   border-radius: 10px;

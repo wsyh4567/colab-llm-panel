@@ -3,10 +3,13 @@ import {
   api,
   getSavedAdminToken,
   setSavedAdminToken,
+  type ApiKeyRecord,
   type DeployConfig,
   type LogEntry,
+  type ModelInstance,
   type PanelSnapshot,
 } from './api'
+import { t } from './i18n'
 
 const THEME_KEY = 'colab_llm_theme_mode'
 
@@ -29,6 +32,7 @@ export const needsAdminToken = ref(false)
 export const snapshot = ref<PanelSnapshot | null>(null)
 export const logs = ref<LogEntry[]>([])
 export const oauthUrl = ref('')
+export const selectedInstanceId = ref<string>('')
 
 export const form = reactive<DeployConfig>({
   session: 'colab-llm',
@@ -50,6 +54,16 @@ let eventSource: EventSource | null = null
 let pollTimer: number | null = null
 
 export const state = computed(() => snapshot.value?.state)
+export const instances = computed<ModelInstance[]>(() => snapshot.value?.instances || [])
+export const runningInstances = computed<ModelInstance[]>(() =>
+  instances.value.filter((i) => i.runtime.service_accepting_traffic)
+)
+export const apiKeys = computed<ApiKeyRecord[]>(() => snapshot.value?.api_keys || [])
+export const requireApiKey = computed<boolean>(() => Boolean(snapshot.value?.require_api_key))
+export const selectedInstance = computed<ModelInstance | null>(
+  () => instances.value.find((i) => i.id === selectedInstanceId.value) || instances.value[0] || null
+)
+
 export const gpuPresets = computed(() => snapshot.value?.presets.gpus || {})
 export const quantOptions = computed(() => snapshot.value?.presets.quants || [])
 export const modelPresets = computed(() => snapshot.value?.presets.models || [])
@@ -60,27 +74,49 @@ export const apiBaseUrl = computed(() => {
   return `${window.location.protocol}//${window.location.hostname}:${apiPort}/v1`
 })
 
-export const phaseMeta = computed(() => {
-  const p = state.value?.phase || 'idle'
-  const map: Record<string, { label: string; type: 'success' | 'info' | 'warning' | 'error' | 'default' }> = {
-    idle: { label: '未启动', type: 'default' },
-    deploying: { label: '部署中', type: 'info' },
-    starting: { label: '启动中', type: 'info' },
-    running: { label: '运行中', type: 'success' },
-    paused: { label: '已暂停', type: 'warning' },
-    stopping: { label: '释放中', type: 'warning' },
-    stopped: { label: '已释放 (0 扣费)', type: 'default' },
-    error: { label: '异常', type: 'error' },
+export function phaseMetaFor(
+  phase?: string
+): { label: string; type: 'success' | 'info' | 'warning' | 'error' | 'default' } {
+  const p = phase || 'idle'
+  const typeMap: Record<string, 'success' | 'info' | 'warning' | 'error' | 'default'> = {
+    idle: 'default',
+    deploying: 'info',
+    starting: 'info',
+    running: 'success',
+    paused: 'warning',
+    stopping: 'warning',
+    stopped: 'default',
+    error: 'error',
   }
-  return map[p] || { label: p, type: 'default' }
-})
+  return {
+    label: t(`phase.${p}`),
+    type: typeMap[p] || 'default',
+  }
+}
+
+export const phaseMeta = computed(() => phaseMetaFor(state.value?.phase))
+
+export function isInstanceBusy(inst?: ModelInstance | null): boolean {
+  return ['deploying', 'starting', 'stopping'].includes(inst?.runtime.phase || '')
+}
 
 export const isBusyPhase = computed(() =>
   ['deploying', 'starting', 'stopping'].includes(state.value?.phase || '')
 )
 
-export function syncFormFromSnapshot(snap: PanelSnapshot) {
-  Object.assign(form, snap.config)
+export function applySnapshot(snap: PanelSnapshot, syncConfig = false) {
+  snapshot.value = snap
+  if (!selectedInstanceId.value || !snap.instances.some((i) => i.id === selectedInstanceId.value)) {
+    selectedInstanceId.value = snap.default_instance_id || snap.instances[0]?.id || ''
+  }
+  if (syncConfig) {
+    const target = snap.instances.find((i) => i.id === selectedInstanceId.value) || snap.instances[0]
+    if (target) {
+      Object.assign(form, target.config)
+    } else if (snap.config) {
+      Object.assign(form, snap.config)
+    }
+  }
   if (snap.state.oauth_pending && snap.state.oauth_url) {
     oauthUrl.value = snap.state.oauth_url
   }
@@ -89,11 +125,8 @@ export function syncFormFromSnapshot(snap: PanelSnapshot) {
 export async function fetchStatus(refresh = false, syncConfig = false): Promise<void> {
   try {
     const snap = await api.status(refresh)
-    snapshot.value = snap
     needsAdminToken.value = false
-    if (syncConfig) {
-      syncFormFromSnapshot(snap)
-    }
+    applySnapshot(snap, syncConfig)
   } catch (err: any) {
     if (err.status === 401) {
       needsAdminToken.value = true
@@ -108,13 +141,14 @@ export function connectLogStream() {
     eventSource.close()
     eventSource = null
   }
+  logs.value = []
   const es = new EventSource(api.logStreamUrl())
   es.onmessage = (ev) => {
     try {
       const entry = JSON.parse(ev.data) as LogEntry
       logs.value.push(entry)
-      if (logs.value.length > 800) {
-        logs.value.splice(0, logs.value.length - 800)
+      if (logs.value.length > 1000) {
+        logs.value.splice(0, logs.value.length - 1000)
       }
     } catch {
       // ignore

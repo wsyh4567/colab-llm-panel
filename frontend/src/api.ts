@@ -57,6 +57,48 @@ export interface DeployConfig {
   idle_stop_minutes: number
 }
 
+export interface InstanceRuntime {
+  phase: string
+  active_gpu: string
+  service_accepting_traffic: boolean
+  tunnel_connected: boolean
+  remote_healthy: boolean
+  last_error: string
+  deploy_summary: Record<string, any>
+  total_api_requests: number
+  last_api_activity_ts: number
+  updated_at: string
+}
+
+export interface ModelInstance {
+  id: string
+  name: string
+  model_alias: string
+  tunnel_port: number
+  created_at: string
+  config: DeployConfig
+  runtime: InstanceRuntime
+  idle_remaining_seconds: number | null
+}
+
+export interface ApiKeyRecord {
+  id: string
+  name: string
+  key: string
+  enabled: boolean
+  allowed_models: string[]
+  note: string
+  created_at: string
+  last_used_at: string
+  request_count: number
+}
+
+export interface ApiKeyListResponse {
+  require_api_key: boolean
+  keys: ApiKeyRecord[]
+  key?: ApiKeyRecord
+}
+
 export interface RuntimeState {
   authenticated: boolean
   oauth_pending: boolean
@@ -83,6 +125,10 @@ export interface RuntimeState {
 export interface PanelSnapshot {
   state: RuntimeState
   config: DeployConfig
+  default_instance_id: string
+  instances: ModelInstance[]
+  require_api_key: boolean
+  api_keys: ApiKeyRecord[]
   idle_remaining_seconds: number | null
   presets: {
     gpus: Record<string, GpuPreset>
@@ -97,6 +143,8 @@ export interface PanelSnapshot {
 }
 
 export interface RemoteTelemetry {
+  instance_id?: string
+  instance_name?: string
   session: string
   gpu: {
     name?: string
@@ -121,6 +169,7 @@ export interface LogEntry {
   ts: string
   level: string
   msg: string
+  instance_id?: string
 }
 
 const TOKEN_STORAGE_KEY = 'colab_llm_admin_token'
@@ -179,28 +228,106 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
   logout: () => request<PanelSnapshot>('/api/admin/colab/logout', { method: 'POST' }),
-  saveConfig: (config: Partial<DeployConfig>) =>
-    request<PanelSnapshot>('/api/admin/config', {
+  stopAllSessions: () => request<PanelSnapshot>('/api/admin/sessions/stop-all', { method: 'POST' }),
+  inspectHfRepo: (repo: string) =>
+    request<HfInspectResult>(`/api/admin/hf/inspect?repo=${encodeURIComponent(repo)}`),
+
+  // Multi-model instances
+  createInstance: (payload: {
+    name?: string
+    model_alias?: string
+    config?: Partial<DeployConfig>
+    auto_deploy?: boolean
+  }) =>
+    request<{ instance: ModelInstance; snapshot: PanelSnapshot }>('/api/admin/instances', {
       method: 'POST',
-      body: JSON.stringify(config),
+      body: JSON.stringify(payload),
     }),
-  deploy: (config: Partial<DeployConfig>, recreate_vm = false) =>
-    request<{ started: boolean; phase: string }>('/api/admin/service/deploy', {
-      method: 'POST',
-      body: JSON.stringify({ config, recreate_vm }),
+  updateInstance: (
+    instanceId: string,
+    payload: { name?: string; model_alias?: string; config?: Partial<DeployConfig> }
+  ) =>
+    request<{ instance: ModelInstance; snapshot: PanelSnapshot }>(
+      `/api/admin/instances/${encodeURIComponent(instanceId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteInstance: (instanceId: string) =>
+    request<PanelSnapshot>(`/api/admin/instances/${encodeURIComponent(instanceId)}`, {
+      method: 'DELETE',
     }),
-  startService: () => request<{ started: boolean; phase: string }>('/api/admin/service/start', { method: 'POST' }),
-  pauseService: (stop_remote_server = false) =>
-    request<PanelSnapshot>('/api/admin/service/pause', {
+  deployInstance: (
+    instanceId: string,
+    payload: { name?: string; model_alias?: string; config?: Partial<DeployConfig>; recreate_vm?: boolean }
+  ) =>
+    request<{ started: boolean; phase: string; instance_id: string }>(
+      `/api/admin/instances/${encodeURIComponent(instanceId)}/deploy`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  startInstance: (instanceId: string) =>
+    request<{ started: boolean; phase: string; instance_id: string }>(
+      `/api/admin/instances/${encodeURIComponent(instanceId)}/start`,
+      { method: 'POST' }
+    ),
+  pauseInstance: (instanceId: string, stop_remote_server = false) =>
+    request<PanelSnapshot>(`/api/admin/instances/${encodeURIComponent(instanceId)}/pause`, {
       method: 'POST',
       body: JSON.stringify({ stop_remote_server }),
     }),
-  stopService: () => request<PanelSnapshot>('/api/admin/service/stop', { method: 'POST' }),
-  stopAllSessions: () => request<PanelSnapshot>('/api/admin/sessions/stop-all', { method: 'POST' }),
-  reconnectTunnel: () => request<PanelSnapshot>('/api/admin/tunnel/reconnect', { method: 'POST' }),
-  remoteTelemetry: () => request<RemoteTelemetry>('/api/admin/remote/telemetry'),
-  inspectHfRepo: (repo: string) =>
-    request<HfInspectResult>(`/api/admin/hf/inspect?repo=${encodeURIComponent(repo)}`),
+  stopInstance: (instanceId: string) =>
+    request<PanelSnapshot>(`/api/admin/instances/${encodeURIComponent(instanceId)}/stop`, {
+      method: 'POST',
+    }),
+  reconnectInstanceTunnel: (instanceId: string) =>
+    request<PanelSnapshot>(`/api/admin/instances/${encodeURIComponent(instanceId)}/tunnel/reconnect`, {
+      method: 'POST',
+    }),
+  instanceTelemetry: (instanceId: string) =>
+    request<RemoteTelemetry>(`/api/admin/instances/${encodeURIComponent(instanceId)}/telemetry`),
+
+  // Multi-API-Key CRUD
+  apiKeys: () => request<ApiKeyListResponse>('/api/admin/api-keys'),
+  createApiKey: (payload: {
+    name: string
+    key?: string
+    enabled?: boolean
+    allowed_models?: string[]
+    note?: string
+  }) =>
+    request<ApiKeyListResponse>('/api/admin/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateApiKey: (
+    keyId: string,
+    payload: {
+      name?: string
+      key?: string
+      regenerate?: boolean
+      enabled?: boolean
+      allowed_models?: string[]
+      note?: string
+    }
+  ) =>
+    request<ApiKeyListResponse>(`/api/admin/api-keys/${encodeURIComponent(keyId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteApiKey: (keyId: string) =>
+    request<ApiKeyListResponse>(`/api/admin/api-keys/${encodeURIComponent(keyId)}`, {
+      method: 'DELETE',
+    }),
+  setRequireApiKey: (require_api_key: boolean) =>
+    request<ApiKeyListResponse>('/api/admin/api-keys/settings', {
+      method: 'POST',
+      body: JSON.stringify({ require_api_key }),
+    }),
+
   logStreamUrl: () => {
     const token = getSavedAdminToken()
     return token

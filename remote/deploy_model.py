@@ -79,10 +79,55 @@ def log(msg: str) -> None:
     print(f"[colab-llm] {msg}", flush=True)
 
 
-def run(cmd: list[str] | str, *, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str] | str,
+    *,
+    check: bool = True,
+    env: dict | None = None,
+    stream: bool = True,
+) -> subprocess.CompletedProcess:
     shell = isinstance(cmd, str)
     log(f"$ {cmd if shell else ' '.join(cmd)}")
-    return subprocess.run(cmd, shell=shell, check=check, env=env)
+    if not stream:
+        return subprocess.run(cmd, shell=shell, check=check, env=env)
+
+    # Pipe child stdout/stderr through Python print() so Jupyter/colab exec streams live progress!
+    proc = subprocess.Popen(
+        cmd,
+        shell=shell,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    last_progress_ts = 0.0
+    tail_lines: list[str] = []
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        line = raw.rstrip("\r\n")
+        if not line:
+            continue
+        tail_lines.append(line)
+        if len(tail_lines) > 40:
+            tail_lines.pop(0)
+
+        low = line.lower()
+        is_important = any(
+            k in low for k in ("error:", "fatal:", "failed", "warning:", "linking ", "built target")
+        )
+        now = time.time()
+        if is_important or (now - last_progress_ts >= 3.0):
+            print(f"[build] {line}", flush=True)
+            last_progress_ts = now
+
+    rc = proc.wait()
+    if check and rc != 0:
+        for ln in tail_lines[-15:]:
+            print(f"[build-err] {ln}", flush=True)
+        raise subprocess.CalledProcessError(rc, cmd)
+    return subprocess.CompletedProcess(cmd, rc)
 
 
 def detect_hardware() -> dict:
@@ -186,6 +231,28 @@ def ensure_llama_server() -> Path:
         log(f"Reusing existing llama-server binary: {bin_path}")
         return bin_path
 
+    # Fast path: reuse pre-compiled binary uploaded from Docker host cache (/data/bin_cache)
+    cached_gz = Path("/content/llama-server-cached.gz")
+    if cached_gz.exists() and cached_gz.stat().st_size > 1_000_000:
+        import gzip
+
+        log(f"Restoring cached prebuilt llama-server binary from {cached_gz} (skipping 10m CUDA compile)...")
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with gzip.open(cached_gz, "rb") as src, bin_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(bin_path, 0o755)
+            cached_gz.unlink(missing_ok=True)
+            check_res = subprocess.run([str(bin_path), "--help"], capture_output=True, text=True, timeout=15)
+            if check_res.returncode == 0 or "llama-server" in (check_res.stdout + check_res.stderr).lower():
+                log(f"Cached llama-server binary verified and ready: {bin_path}")
+                return bin_path
+            log("Cached binary verification failed; falling back to source build...")
+            bin_path.unlink(missing_ok=True)
+        except Exception as exc:
+            log(f"Failed to restore cached binary ({exc}); falling back to source build...")
+            bin_path.unlink(missing_ok=True)
+
     log("Installing build dependencies (cmake, ninja, ccache)...")
     run("apt-get update -qq && apt-get install -y -qq cmake ninja-build ccache libcurl4-openssl-dev")
 
@@ -234,13 +301,34 @@ def ensure_llama_server() -> Path:
 
 
 def resolve_local_model(quant: str) -> tuple[Path | None, Path | None]:
-    if HF_REPO == "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF" and quant in OS_SOFTWARE_QUANTS:
-        shard1, shard2 = OS_SOFTWARE_QUANTS[quant]
-        p1, p2 = MODEL_DIR / shard1, MODEL_DIR / shard2
-        if p1.exists() and p2.exists():
-            mm = (MODEL_DIR / OS_SOFTWARE_MMPROJ) if (ENABLE_VISION and (MODEL_DIR / OS_SOFTWARE_MMPROJ).exists()) else None
-            return p1, mm
-    return None, None
+    if not MODEL_DIR.exists():
+        return None, None
+    local_ggufs = sorted(
+        p for p in MODEL_DIR.rglob("*.gguf")
+        if p.is_file() and not any(x in p.name.lower() for x in ("mmproj", "imatrix", "mtp-", "-lora"))
+    )
+    if not local_ggufs:
+        return None, None
+    hits = [p for p in local_ggufs if quant.lower() in p.name.lower()] if quant and quant != "auto" else local_ggufs
+    if not hits:
+        hits = local_ggufs
+    first = hits[0]
+    if "-00001-of-" in first.name:
+        prefix = first.name.split("-00001-of-")[0]
+        shards = sorted(p for p in local_ggufs if p.name.startswith(prefix))
+        m_total = None
+        try:
+            m_total = int(first.name.split("-of-")[1].split(".")[0])
+        except Exception:
+            pass
+        if m_total and len(shards) < m_total:
+            return None, None
+    mm = None
+    if ENABLE_VISION:
+        mm_hits = sorted(p for p in MODEL_DIR.rglob("*mmproj*.gguf") if p.is_file())
+        if mm_hits:
+            mm = mm_hits[0]
+    return first, mm
 
 
 def download_model(quant: str) -> tuple[Path, Path | None]:
@@ -252,28 +340,6 @@ def download_model(quant: str) -> tuple[Path, Path | None]:
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     mmproj_local: Path | None = None
-
-    if HF_REPO == "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF":
-        if quant not in OS_SOFTWARE_QUANTS:
-            raise ValueError(
-                f"Unknown QUANT='{quant}'. Supported for {HF_REPO}: {', '.join(OS_SOFTWARE_QUANTS)}"
-            )
-        shard1, shard2 = OS_SOFTWARE_QUANTS[quant]
-        files_to_get = [shard1, shard2]
-        if ENABLE_VISION:
-            files_to_get.append(OS_SOFTWARE_MMPROJ)
-        for fname in files_to_get:
-            log(f"Downloading {HF_REPO}/{fname} -> {MODEL_DIR}")
-            hf_hub_download(
-                repo_id=HF_REPO,
-                filename=fname,
-                local_dir=str(MODEL_DIR),
-                token=HF_TOKEN,
-            )
-        model_path = MODEL_DIR / shard1
-        if ENABLE_VISION:
-            mmproj_local = MODEL_DIR / OS_SOFTWARE_MMPROJ
-        return model_path, mmproj_local
 
     all_files = list_repo_files(HF_REPO, token=HF_TOKEN)
     model_files = [

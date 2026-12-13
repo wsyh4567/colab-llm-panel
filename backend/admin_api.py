@@ -1,7 +1,8 @@
 """
 Dedicated Admin Web Console ASGI application.
 Runs on its OWN port (ADMIN_PORT, e.g. 18091):
-  - Serves /api/admin/* control-plane REST endpoints + SSE /api/admin/logs/stream
+  - Serves /api/admin/* control-plane REST endpoints (multi-model instances, multi-API-key CRUD,
+    Colab OAuth2, telemetry, streaming chat) + SSE /api/admin/logs/stream
   - Optional X-Admin-Token / Bearer protection when ADMIN_TOKEN env var is configured
   - Serves the static Vite-built Vue 3 SPA from frontend/dist/
 """
@@ -11,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
+from dataclasses import asdict
 from typing import Any
 
 import httpx
@@ -20,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.controller import INTERNAL_TUNNEL_PORT, PROJECT_ROOT, controller
+from backend.controller import PROJECT_ROOT, controller
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip()
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
@@ -62,18 +63,59 @@ class ConfigPatchPayload(BaseModel):
     idle_stop_minutes: int | None = None
 
 
+class InstanceCreatePayload(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    model_alias: str | None = None
+    config: ConfigPatchPayload | None = None
+    auto_deploy: bool = False
+
+
+class InstanceUpdatePayload(BaseModel):
+    name: str | None = None
+    model_alias: str | None = None
+    config: ConfigPatchPayload | None = None
+
+
 class DeployRequest(BaseModel):
+    instance_id: str | None = None
+    name: str | None = None
+    model_alias: str | None = None
     config: ConfigPatchPayload | None = None
     recreate_vm: bool = False
 
 
 class PauseRequest(BaseModel):
+    instance_id: str | None = None
     stop_remote_server: bool = False
+
+
+class ApiKeyCreatePayload(BaseModel):
+    name: str
+    key: str = ""
+    enabled: bool = True
+    allowed_models: list[str] = []
+    note: str = ""
+
+
+class ApiKeyUpdatePayload(BaseModel):
+    name: str | None = None
+    key: str | None = None
+    regenerate: bool = False
+    enabled: bool | None = None
+    allowed_models: list[str] | None = None
+    note: str | None = None
+
+
+class ApiKeySettingsPayload(BaseModel):
+    require_api_key: bool
 
 
 class QuickChatRequest(BaseModel):
     prompt: str
     max_tokens: int = 2048
+    instance_id: str | None = None
+    model: str | None = None
 
 
 class StreamChatRequest(BaseModel):
@@ -82,8 +124,13 @@ class StreamChatRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     stream: bool = True
+    instance_id: str | None = None
+    model: str | None = None
 
 
+# ------------------------------------------------------------------
+# Core Status & Account
+# ------------------------------------------------------------------
 @admin_app.get("/api/admin/auth-mode")
 async def get_auth_mode():
     return {"admin_token_required": bool(ADMIN_TOKEN)}
@@ -104,19 +151,6 @@ async def check_gpus():
 @admin_app.post("/api/admin/sessions/stop-all", dependencies=[Depends(verify_admin)])
 async def stop_all_sessions():
     return await controller.stop_all_sessions()
-
-
-@admin_app.post("/api/admin/tunnel/reconnect", dependencies=[Depends(verify_admin)])
-async def reconnect_tunnel():
-    return await controller.reconnect_tunnel()
-
-
-@admin_app.get("/api/admin/remote/telemetry", dependencies=[Depends(verify_admin)])
-async def remote_telemetry():
-    try:
-        return await controller.fetch_remote_telemetry()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"拉取远端遥测失败: {exc}")
 
 
 @admin_app.get("/api/admin/hf/inspect", dependencies=[Depends(verify_admin)])
@@ -148,44 +182,257 @@ async def colab_logout():
     return await controller.logout()
 
 
+# ------------------------------------------------------------------
+# Multi-Model Instance CRUD & Per-Instance Lifecycle
+# ------------------------------------------------------------------
+@admin_app.get("/api/admin/instances", dependencies=[Depends(verify_admin)])
+async def list_instances():
+    return {
+        "default_instance_id": controller.default_instance_id,
+        "instances": [inst.to_snapshot_dict() for inst in controller.instances.values()],
+    }
+
+
+@admin_app.post("/api/admin/instances", dependencies=[Depends(verify_admin)])
+async def create_instance(payload: InstanceCreatePayload):
+    try:
+        data: dict[str, Any] = {}
+        if payload.id:
+            data["id"] = payload.id
+        if payload.name:
+            data["name"] = payload.name
+        if payload.model_alias:
+            data["model_alias"] = payload.model_alias
+        if payload.config:
+            data["config"] = {k: v for k, v in payload.config.model_dump().items() if v is not None}
+        inst = controller.create_instance(data)
+        if payload.auto_deploy:
+            await controller.trigger_deploy(instance_id=inst.id)
+        return {"instance": inst.to_snapshot_dict(), "snapshot": controller.snapshot()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@admin_app.put("/api/admin/instances/{instance_id}", dependencies=[Depends(verify_admin)])
+async def update_instance(instance_id: str, payload: InstanceUpdatePayload):
+    try:
+        patch: dict[str, Any] = {}
+        if payload.name is not None:
+            patch["name"] = payload.name
+        if payload.model_alias is not None:
+            patch["model_alias"] = payload.model_alias
+        if payload.config is not None:
+            patch["config"] = {k: v for k, v in payload.config.model_dump().items() if v is not None}
+        inst = controller.update_instance(instance_id, patch)
+        controller.emit_log(
+            f"Configuration saved for '{inst.name}' (GPU={inst.config.gpu}, quant={inst.config.quant}).",
+            instance_id=inst.id,
+        )
+        return {"instance": inst.to_snapshot_dict(), "snapshot": controller.snapshot()}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.delete("/api/admin/instances/{instance_id}", dependencies=[Depends(verify_admin)])
+async def delete_instance(instance_id: str):
+    try:
+        return await controller.delete_instance(instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/instances/{instance_id}/deploy", dependencies=[Depends(verify_admin)])
+async def deploy_instance(instance_id: str, req: DeployRequest):
+    patch: dict[str, Any] = {}
+    if req.name is not None:
+        patch["name"] = req.name
+    if req.model_alias is not None:
+        patch["model_alias"] = req.model_alias
+    if req.config is not None:
+        patch["config"] = {k: v for k, v in req.config.model_dump().items() if v is not None}
+    try:
+        return await controller.trigger_deploy(patch or None, recreate_vm=req.recreate_vm, instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@admin_app.post("/api/admin/instances/{instance_id}/start", dependencies=[Depends(verify_admin)])
+async def start_instance(instance_id: str):
+    try:
+        return await controller.trigger_start(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@admin_app.post("/api/admin/instances/{instance_id}/pause", dependencies=[Depends(verify_admin)])
+async def pause_instance(instance_id: str, req: PauseRequest):
+    try:
+        return await controller.pause_service(stop_remote_server=req.stop_remote_server, instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/instances/{instance_id}/stop", dependencies=[Depends(verify_admin)])
+async def stop_instance(instance_id: str):
+    try:
+        return await controller.stop_service(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/instances/{instance_id}/tunnel/reconnect", dependencies=[Depends(verify_admin)])
+async def reconnect_instance_tunnel(instance_id: str):
+    try:
+        return await controller.reconnect_tunnel(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.get("/api/admin/instances/{instance_id}/telemetry", dependencies=[Depends(verify_admin)])
+async def instance_telemetry(instance_id: str):
+    try:
+        return await controller.fetch_remote_telemetry(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取远端遥测失败: {exc}")
+
+
+# ------------------------------------------------------------------
+# Multi-API-Key CRUD & Gateway Auth Settings
+# ------------------------------------------------------------------
+@admin_app.get("/api/admin/api-keys", dependencies=[Depends(verify_admin)])
+async def get_api_keys():
+    return controller.list_api_keys()
+
+
+@admin_app.post("/api/admin/api-keys", dependencies=[Depends(verify_admin)])
+async def create_api_key(payload: ApiKeyCreatePayload):
+    try:
+        rec = controller.create_api_key(
+            name=payload.name,
+            key=payload.key,
+            enabled=payload.enabled,
+            allowed_models=payload.allowed_models,
+            note=payload.note,
+        )
+        return {"key": asdict(rec), **controller.list_api_keys()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.put("/api/admin/api-keys/{key_id}", dependencies=[Depends(verify_admin)])
+async def update_api_key(key_id: str, payload: ApiKeyUpdatePayload):
+    try:
+        rec = controller.update_api_key(key_id, payload.model_dump(exclude_none=True))
+        return {"key": asdict(rec), **controller.list_api_keys()}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@admin_app.delete("/api/admin/api-keys/{key_id}", dependencies=[Depends(verify_admin)])
+async def delete_api_key(key_id: str):
+    try:
+        controller.delete_api_key(key_id)
+        return controller.list_api_keys()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/api-keys/settings", dependencies=[Depends(verify_admin)])
+async def update_api_key_settings(payload: ApiKeySettingsPayload):
+    controller.set_require_api_key(payload.require_api_key)
+    return controller.list_api_keys()
+
+
+# ------------------------------------------------------------------
+# Backward-Compatible Single-Instance Routes (operate on default or specified instance)
+# ------------------------------------------------------------------
+@admin_app.post("/api/admin/tunnel/reconnect", dependencies=[Depends(verify_admin)])
+async def reconnect_tunnel(instance_id: str | None = None):
+    try:
+        return await controller.reconnect_tunnel(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.get("/api/admin/remote/telemetry", dependencies=[Depends(verify_admin)])
+async def remote_telemetry(instance_id: str | None = None):
+    try:
+        return await controller.fetch_remote_telemetry(instance_id=instance_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取远端遥测失败: {exc}")
+
+
 @admin_app.post("/api/admin/config", dependencies=[Depends(verify_admin)])
-async def save_config(payload: ConfigPatchPayload):
+async def save_config(payload: ConfigPatchPayload, instance_id: str | None = None):
     patch = {k: v for k, v in payload.model_dump().items() if v is not None}
-    controller.update_config(patch)
-    controller.emit_log(f"Configuration saved (GPU={controller.config.gpu}, quant={controller.config.quant}).")
-    return controller.snapshot()
+    try:
+        inst = controller.get_instance(instance_id)
+        controller.update_instance(inst.id, {"config": patch})
+        controller.emit_log(
+            f"Configuration saved (GPU={inst.config.gpu}, quant={inst.config.quant}).",
+            instance_id=inst.id,
+        )
+        return controller.snapshot()
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @admin_app.post("/api/admin/service/deploy", dependencies=[Depends(verify_admin)])
 async def deploy_model(req: DeployRequest):
     patch = {k: v for k, v in req.config.model_dump().items() if v is not None} if req.config else None
     try:
-        return await controller.trigger_deploy(patch, recreate_vm=req.recreate_vm)
+        return await controller.trigger_deploy(
+            {"config": patch} if patch else None,
+            recreate_vm=req.recreate_vm,
+            instance_id=req.instance_id,
+        )
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
 @admin_app.post("/api/admin/service/start", dependencies=[Depends(verify_admin)])
-async def start_service():
+async def start_service(instance_id: str | None = None):
     try:
-        return await controller.trigger_start()
+        return await controller.trigger_start(instance_id=instance_id)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
 @admin_app.post("/api/admin/service/pause", dependencies=[Depends(verify_admin)])
 async def pause_service(req: PauseRequest):
-    return await controller.pause_service(stop_remote_server=req.stop_remote_server)
+    return await controller.pause_service(
+        stop_remote_server=req.stop_remote_server,
+        instance_id=req.instance_id,
+    )
 
 
 @admin_app.post("/api/admin/service/stop", dependencies=[Depends(verify_admin)])
-async def stop_service():
-    return await controller.stop_service()
+async def stop_service(instance_id: str | None = None):
+    return await controller.stop_service(instance_id=instance_id)
 
 
+# ------------------------------------------------------------------
+# Logs & Multi-Model Streaming Chat
+# ------------------------------------------------------------------
 @admin_app.get("/api/admin/logs", dependencies=[Depends(verify_admin)])
-async def get_logs(limit: int = 200):
-    return {"logs": controller.get_recent_logs(limit)}
+async def get_logs(limit: int = 200, instance_id: str = ""):
+    return {"logs": controller.get_recent_logs(limit, instance_id=instance_id)}
 
 
 @admin_app.get("/api/admin/logs/stream", dependencies=[Depends(verify_admin)])
@@ -205,28 +452,50 @@ async def stream_logs():
     )
 
 
+def _resolve_chat_target(instance_id: str | None, model: str | None):
+    if instance_id:
+        try:
+            inst = controller.get_instance(instance_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if not inst.runtime.service_accepting_traffic:
+            raise HTTPException(
+                status_code=503,
+                detail=f"模型「{inst.name}」当前状态为 {inst.runtime.phase}，请先启动或部署该模型。",
+            )
+        return inst
+
+    inst, reason = controller.resolve_gateway_instance(model)
+    if inst is None:
+        if reason == "no_running_models":
+            raise HTTPException(
+                status_code=503,
+                detail=f"当前没有运行中的模型（状态：{controller.state.phase}），请先在控制台部署或启动模型。",
+            )
+        raise HTTPException(status_code=404, detail=f"未找到运行中的模型: {model}")
+    return inst
+
+
 @admin_app.post("/api/admin/test-chat", dependencies=[Depends(verify_admin)])
 async def test_chat(req: QuickChatRequest):
-    if not controller.state.service_accepting_traffic:
-        raise HTTPException(
-            status_code=503,
-            detail=f"推理服务当前状态为 {controller.state.phase}，请先点击「部署模型」或「开始服务」。",
-        )
-    controller.mark_api_activity()
+    inst = _resolve_chat_target(req.instance_id, req.model)
+    controller.mark_api_activity(inst.id)
     payload: dict[str, Any] = {
-        "model": "local-model",
+        "model": inst.model_alias,
         "messages": [{"role": "user", "content": req.prompt}],
         "max_tokens": req.max_tokens,
     }
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             r = await client.post(
-                f"http://127.0.0.1:{INTERNAL_TUNNEL_PORT}/v1/chat/completions",
+                f"http://127.0.0.1:{inst.tunnel_port}/v1/chat/completions",
                 json=payload,
             )
             r.raise_for_status()
             data = r.json()
         return {
+            "instance_id": inst.id,
+            "model": inst.model_alias,
             "reply": data["choices"][0]["message"].get("content", ""),
             "usage": data.get("usage", {}),
             "timings": data.get("timings", {}),
@@ -237,14 +506,10 @@ async def test_chat(req: QuickChatRequest):
 
 @admin_app.post("/api/admin/chat/stream", dependencies=[Depends(verify_admin)])
 async def stream_chat(req: StreamChatRequest):
-    if not controller.state.service_accepting_traffic:
-        raise HTTPException(
-            status_code=503,
-            detail=f"推理服务当前状态为 {controller.state.phase}，请先在控制台启动服务。",
-        )
-    controller.mark_api_activity()
+    inst = _resolve_chat_target(req.instance_id, req.model)
+    controller.mark_api_activity(inst.id)
     payload: dict[str, Any] = {
-        "model": "local-model",
+        "model": inst.model_alias,
         "messages": req.messages,
         "max_tokens": max(64, min(req.max_tokens, 32768)),
         "stream": req.stream,
@@ -255,22 +520,17 @@ async def stream_chat(req: StreamChatRequest):
     if req.top_p is not None:
         payload["top_p"] = req.top_p
 
+    upstream_url = f"http://127.0.0.1:{inst.tunnel_port}/v1/chat/completions"
+
     if not req.stream:
         async with httpx.AsyncClient(timeout=300.0) as client:
-            r = await client.post(
-                f"http://127.0.0.1:{INTERNAL_TUNNEL_PORT}/v1/chat/completions",
-                json=payload,
-            )
+            r = await client.post(upstream_url, json=payload)
             r.raise_for_status()
             return r.json()
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0))
     try:
-        upstream_req = client.build_request(
-            "POST",
-            f"http://127.0.0.1:{INTERNAL_TUNNEL_PORT}/v1/chat/completions",
-            json=payload,
-        )
+        upstream_req = client.build_request("POST", upstream_url, json=payload)
         upstream_resp = await client.send(upstream_req, stream=True)
         if upstream_resp.status_code >= 400:
             err_body = (await upstream_resp.aread()).decode("utf-8", errors="replace")

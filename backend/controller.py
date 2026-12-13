@@ -1,14 +1,18 @@
 """
-Core headless controller for Google Colab GPU + llama.cpp (GGUF LLM) + SSH tunnel.
+Core headless controller for multi-model Google Colab GPU + llama.cpp (GGUF LLM) + SSH tunnels
+and multi-API-key OpenAI Gateway authentication.
 Shared in-memory between the isolated Admin Console ASGI app and OpenAI Gateway ASGI app.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 from collections import deque
@@ -23,9 +27,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REMOTE_SCRIPT = PROJECT_ROOT / "remote" / "deploy_model.py"
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(PROJECT_ROOT / "data")))
 STATE_FILE = DATA_DIR / "panel_state.json"
+BIN_CACHE_DIR = DATA_DIR / "bin_cache"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 INTERNAL_TUNNEL_PORT = int(os.environ.get("INTERNAL_TUNNEL_PORT", "18089"))
 REMOTE_LLAMA_PORT = int(os.environ.get("REMOTE_LLAMA_PORT", "18080"))
+
+_RESERVED_PORTS = {
+    8091,
+    8092,
+    18091,
+    18092,
+    int(os.environ.get("ADMIN_PORT", "8091")),
+    int(os.environ.get("API_PORT", "8092")),
+}
 
 _COLAB_LOG_LINE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3}\s+-\s+(?P<logger>[^\s]+)\s+-\s+(?P<lvl>[A-Z]+)\s+-\s+(?P<msg>.*)$"
@@ -98,6 +113,35 @@ def _classify_stream_level(line: str) -> str:
     if any(tok in low for tok in ("warning:", "warn:", "[warn]", "retrying in", "--high-mem ignored")):
         return "warn"
     return "info"
+
+
+def _slugify_id(raw: str, fallback: str = "model") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
+    return (cleaned[:40] or fallback)
+
+
+def _derive_model_alias(hf_repo: str, fallback: str = "local-model") -> str:
+    tail = (hf_repo or "").strip().split("/")[-1]
+    tail = re.sub(r"[-_]?gguf$", "", tail, flags=re.IGNORECASE)
+    return _slugify_id(tail, fallback=fallback)
+
+
+def _derive_display_name(hf_repo: str, fallback: str = "Colab Model") -> str:
+    tail = (hf_repo or "").strip().split("/")[-1]
+    tail = re.sub(r"[-_]?gguf$", "", tail, flags=re.IGNORECASE)
+    return tail or fallback
+
+
+def _generate_api_key() -> str:
+    return f"sk-colab-{secrets.token_hex(16)}"
+
+
+def _allocate_tunnel_port(used_ports: set[int]) -> int:
+    port = INTERNAL_TUNNEL_PORT
+    while port in used_ports or port in _RESERVED_PORTS:
+        port += 1
+    return port
+
 
 GPU_PRESETS: dict[str, dict[str, Any]] = {
     "L4": {
@@ -172,8 +216,8 @@ MODEL_PRESETS = [
         "tag": "默认推荐",
     },
     {
-        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
-        "label": "Qwen4-35B-A3B Heretic v2 无审查版 (双分片)",
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "label": "Qwen4-35B-A3B Heretic v3 无审查版 (双分片)",
         "group": "Qwen4 系列",
         "min_gpu": "T4 / 推荐 L4, G4",
         "tag": "无审查",
@@ -282,9 +326,86 @@ class DeployConfig:
     thinking: str = "off"  # on | off
     enable_vision: bool = False
     enable_mtp: bool = True
-    api_key: str = ""
+    api_key: str = ""  # legacy single-key field kept for backward compatibility
     hf_token: str = ""
     idle_stop_minutes: int = 0  # 0 = disabled
+
+
+@dataclass
+class ApiKeyRecord:
+    id: str
+    name: str
+    key: str
+    enabled: bool = True
+    allowed_models: list[str] = field(default_factory=list)
+    note: str = ""
+    created_at: str = ""
+    last_used_at: str = ""
+    request_count: int = 0
+
+
+@dataclass
+class InstanceRuntime:
+    phase: str = "idle"  # idle | deploying | starting | running | paused | stopping | stopped | error
+    active_gpu: str = ""
+    service_accepting_traffic: bool = False
+    tunnel_connected: bool = False
+    remote_healthy: bool = False
+    last_error: str = ""
+    deploy_summary: dict[str, Any] = field(default_factory=dict)
+    total_api_requests: int = 0
+    last_api_activity_ts: float = 0.0
+    updated_at: str = ""
+
+
+@dataclass
+class ModelInstance:
+    id: str
+    name: str
+    model_alias: str
+    config: DeployConfig
+    tunnel_port: int
+    created_at: str = ""
+    runtime: InstanceRuntime = field(default_factory=InstanceRuntime)
+    _op_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    _active_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
+    _deploy_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
+    _tunnel_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
+    _tunnel_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
+
+    def idle_remaining_seconds(self) -> int | None:
+        idle_min = self.config.idle_stop_minutes
+        if (
+            idle_min > 0
+            and self.runtime.phase in ("running", "paused")
+            and self.runtime.last_api_activity_ts > 0
+        ):
+            elapsed = time.time() - self.runtime.last_api_activity_ts
+            return max(0, int(idle_min * 60 - elapsed))
+        return None
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "model_alias": self.model_alias,
+            "tunnel_port": self.tunnel_port,
+            "created_at": self.created_at,
+            "config": asdict(self.config),
+            "deploy_summary": self.runtime.deploy_summary,
+        }
+
+    def to_snapshot_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "model_alias": self.model_alias,
+            "tunnel_port": self.tunnel_port,
+            "created_at": self.created_at,
+            "config": asdict(self.config),
+            "runtime": asdict(self.runtime),
+            "idle_remaining_seconds": self.idle_remaining_seconds(),
+        }
 
 
 @dataclass
@@ -300,7 +421,7 @@ class RuntimeState:
     active_gpu: str = ""
     gpu_availability: dict[str, dict[str, Any]] = field(default_factory=dict)
     gpu_checked_at: str = ""
-    phase: str = "idle"  # idle | deploying | starting | running | paused | stopping | stopped | error
+    phase: str = "idle"
     service_accepting_traffic: bool = False
     tunnel_connected: bool = False
     remote_healthy: bool = False
@@ -314,48 +435,236 @@ class RuntimeState:
 class ColabServiceController:
     def __init__(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.config = self._load_config()
         self.state = RuntimeState(updated_at=self._now_iso())
 
-        self._logs: deque[dict[str, str]] = deque(maxlen=600)
+        self.instances: dict[str, ModelInstance] = {}
+        self.default_instance_id: str = ""
+        self.api_keys: list[ApiKeyRecord] = []
+        self.require_api_key: bool = False
+
+        self._logs: deque[dict[str, str]] = deque(maxlen=1000)
         self._subscribers: set[asyncio.Queue[dict[str, str]]] = set()
-        self._op_lock = asyncio.Lock()
 
         self._oauth_proc: asyncio.subprocess.Process | None = None
-        self._active_proc: asyncio.subprocess.Process | None = None
-        self._tunnel_proc: asyncio.subprocess.Process | None = None
-        self._tunnel_task: asyncio.Task[None] | None = None
-        self._deploy_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._usage_dirty_count: int = 0
+
+        self._load_state()
+        self._sync_aggregate_state()
 
     @staticmethod
     def _now_iso() -> str:
         return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-    def _load_config(self) -> DeployConfig:
-        if STATE_FILE.exists():
-            try:
-                raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                cfg_data = raw.get("config", {})
-                valid_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
-                return DeployConfig(**{k: v for k, v in cfg_data.items() if k in valid_keys})
-            except Exception:
-                pass
+    @property
+    def config(self) -> DeployConfig:
+        inst = self._primary_instance()
+        if inst is not None:
+            return inst.config
         return DeployConfig(
             session=os.environ.get("DEFAULT_SESSION", "colab-llm"),
             gpu=os.environ.get("DEFAULT_GPU", "L4"),
-            api_key=os.environ.get("GATEWAY_API_KEY", ""),
+            api_key="",
         )
 
-    def _save_config(self) -> None:
+    def _primary_instance(self) -> ModelInstance | None:
+        if self.default_instance_id and self.default_instance_id in self.instances:
+            return self.instances[self.default_instance_id]
+        if self.instances:
+            first_id = next(iter(self.instances))
+            self.default_instance_id = first_id
+            return self.instances[first_id]
+        return None
+
+    def get_instance(self, instance_id: str | None = None) -> ModelInstance:
+        if instance_id:
+            inst = self.instances.get(instance_id)
+            if inst is None:
+                raise KeyError(f"模型实例不存在: {instance_id}")
+            return inst
+        inst = self._primary_instance()
+        if inst is None:
+            raise KeyError("尚未创建任何模型实例，请先新建一个模型实例。")
+        return inst
+
+    def _load_state(self) -> None:
+        valid_cfg_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
+        valid_key_fields = {f.name for f in ApiKeyRecord.__dataclass_fields__.values()}
+        raw: dict[str, Any] = {}
+        if STATE_FILE.exists():
+            try:
+                raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+
+        # Load API keys (v2)
+        if isinstance(raw.get("api_keys"), list):
+            for item in raw["api_keys"]:
+                if isinstance(item, dict) and item.get("id") and item.get("key"):
+                    filtered = {k: v for k, v in item.items() if k in valid_key_fields}
+                    self.api_keys.append(ApiKeyRecord(**filtered))
+        self.require_api_key = bool(raw.get("require_api_key", False))
+
+        # Load instances (v2) or migrate from v1
+        used_ports: set[int] = set()
+        if isinstance(raw.get("instances"), list) and raw["instances"]:
+            for item in raw["instances"]:
+                if not isinstance(item, dict):
+                    continue
+                cfg_data = item.get("config") or {}
+                cfg = DeployConfig(**{k: v for k, v in cfg_data.items() if k in valid_cfg_keys})
+                inst_id = _slugify_id(str(item.get("id") or cfg.session), fallback="colab-llm")
+                while inst_id in self.instances:
+                    inst_id = f"{inst_id}-{len(self.instances) + 1}"
+                port = int(item.get("tunnel_port") or 0)
+                if port <= 0 or port in used_ports or port in _RESERVED_PORTS:
+                    port = _allocate_tunnel_port(used_ports)
+                used_ports.add(port)
+                alias = _slugify_id(
+                    str(item.get("model_alias") or _derive_model_alias(cfg.hf_repo, inst_id)),
+                    fallback=inst_id,
+                )
+                name = str(item.get("name") or _derive_display_name(cfg.hf_repo, inst_id))
+                inst = ModelInstance(
+                    id=inst_id,
+                    name=name,
+                    model_alias=alias,
+                    config=cfg,
+                    tunnel_port=port,
+                    created_at=str(item.get("created_at") or self._now_iso()),
+                    runtime=InstanceRuntime(
+                        deploy_summary=dict(item.get("deploy_summary") or {}),
+                        updated_at=self._now_iso(),
+                    ),
+                )
+                self.instances[inst_id] = inst
+            self.default_instance_id = str(raw.get("default_instance_id") or "")
+        else:
+            # Migrate v1 single config or bootstrap default instance
+            cfg_data = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+            if cfg_data:
+                cfg = DeployConfig(**{k: v for k, v in cfg_data.items() if k in valid_cfg_keys})
+            else:
+                cfg = DeployConfig(
+                    session=os.environ.get("DEFAULT_SESSION", "colab-llm"),
+                    gpu=os.environ.get("DEFAULT_GPU", "L4"),
+                    api_key=os.environ.get("GATEWAY_API_KEY", ""),
+                )
+            inst_id = _slugify_id(cfg.session, fallback="colab-llm")
+            port = _allocate_tunnel_port(used_ports)
+            inst = ModelInstance(
+                id=inst_id,
+                name=_derive_display_name(cfg.hf_repo, "Qwen4-35B-A3B"),
+                model_alias=_derive_model_alias(cfg.hf_repo, inst_id),
+                config=cfg,
+                tunnel_port=port,
+                created_at=self._now_iso(),
+                runtime=InstanceRuntime(
+                    deploy_summary=dict(raw.get("deploy_summary") or {}),
+                    updated_at=self._now_iso(),
+                ),
+            )
+            self.instances[inst_id] = inst
+            self.default_instance_id = inst_id
+
+        # Auto-migrate legacy GATEWAY_API_KEY / config.api_key into multi-API-key store
+        legacy_keys: list[tuple[str, str]] = []
+        env_key = os.environ.get("GATEWAY_API_KEY", "").strip()
+        if env_key:
+            legacy_keys.append(("环境变量默认 Key (GATEWAY_API_KEY)", env_key))
+        for inst in self.instances.values():
+            if inst.config.api_key.strip():
+                legacy_keys.append((f"已迁移 Key ({inst.name})", inst.config.api_key.strip()))
+                inst.config.api_key = ""
+
+        existing_secret_set = {k.key for k in self.api_keys}
+        migrated = False
+        for label, secret in legacy_keys:
+            if secret and secret not in existing_secret_set:
+                self.api_keys.append(
+                    ApiKeyRecord(
+                        id=f"key_{secrets.token_hex(4)}",
+                        name=label,
+                        key=secret,
+                        enabled=True,
+                        allowed_models=[],
+                        note="自动迁移自旧版单 Key 配置",
+                        created_at=self._now_iso(),
+                    )
+                )
+                existing_secret_set.add(secret)
+                self.require_api_key = True
+                migrated = True
+
+        if migrated or not STATE_FILE.exists():
+            self._save_state()
+
+    def _save_state(self) -> None:
+        primary = self._primary_instance()
         payload = {
-            "config": asdict(self.config),
-            "deploy_summary": self.state.deploy_summary,
+            "version": 2,
+            "default_instance_id": self.default_instance_id,
+            "require_api_key": self.require_api_key,
+            "api_keys": [asdict(k) for k in self.api_keys],
+            "instances": [inst.to_persisted_dict() for inst in self.instances.values()],
+            # Backward-compatible mirrors
+            "config": asdict(primary.config) if primary else asdict(DeployConfig()),
+            "deploy_summary": primary.runtime.deploy_summary if primary else {},
         }
         STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def emit_log(self, msg: str, level: str = "info") -> None:
-        entry = {"ts": self._now_iso(), "level": level, "msg": msg}
+    def _save_config(self) -> None:
+        self._save_state()
+
+    def _sync_aggregate_state(self) -> None:
+        """Keep top-level RuntimeState coherent across multiple running model instances."""
+        all_insts = list(self.instances.values())
+        running = [i for i in all_insts if i.runtime.phase == "running"]
+        deploying = [i for i in all_insts if i.runtime.phase in ("deploying", "starting")]
+        paused = [i for i in all_insts if i.runtime.phase == "paused"]
+        stopping = [i for i in all_insts if i.runtime.phase == "stopping"]
+        primary = self._primary_instance()
+
+        if running:
+            self.state.phase = "running"
+        elif deploying:
+            self.state.phase = deploying[0].runtime.phase
+        elif stopping:
+            self.state.phase = "stopping"
+        elif paused:
+            self.state.phase = "paused"
+        elif primary:
+            self.state.phase = primary.runtime.phase
+        else:
+            self.state.phase = "idle"
+
+        self.state.service_accepting_traffic = any(i.runtime.service_accepting_traffic for i in all_insts)
+        self.state.tunnel_connected = any(i.runtime.tunnel_connected for i in all_insts)
+        self.state.remote_healthy = any(i.runtime.remote_healthy for i in all_insts)
+        self.state.total_api_requests = sum(i.runtime.total_api_requests for i in all_insts)
+        self.state.last_api_activity_ts = max(
+            (i.runtime.last_api_activity_ts for i in all_insts), default=0.0
+        )
+
+        active_gpus = [i.runtime.active_gpu for i in all_insts if i.runtime.active_gpu]
+        if active_gpus:
+            self.state.active_gpu = ", ".join(active_gpus)
+        elif self.state.sessions_detail:
+            hw = [d["hardware"] for d in self.state.sessions_detail if d.get("hardware")]
+            self.state.active_gpu = ", ".join(hw)
+        else:
+            self.state.active_gpu = ""
+
+        if primary:
+            self.state.deploy_summary = primary.runtime.deploy_summary
+            if primary.runtime.last_error:
+                self.state.last_error = primary.runtime.last_error
+
+    # ------------------------------------------------------------------
+    # Logging & SSE Stream
+    # ------------------------------------------------------------------
+    def emit_log(self, msg: str, level: str = "info", instance_id: str = "") -> None:
+        entry = {"ts": self._now_iso(), "level": level, "msg": msg, "instance_id": instance_id}
         self._logs.append(entry)
         for q in list(self._subscribers):
             try:
@@ -366,7 +675,7 @@ class ColabServiceController:
     async def subscribe_logs(
         self, *, keepalive_interval: float | None = None
     ) -> AsyncIterator[dict[str, str] | None]:
-        q: asyncio.Queue[dict[str, str]] = asyncio.Queue(maxsize=200)
+        q: asyncio.Queue[dict[str, str]] = asyncio.Queue(maxsize=300)
         self._subscribers.add(q)
         try:
             for item in list(self._logs):
@@ -384,9 +693,323 @@ class ColabServiceController:
         finally:
             self._subscribers.discard(q)
 
-    def get_recent_logs(self, limit: int = 200) -> list[dict[str, str]]:
+    def get_recent_logs(self, limit: int = 200, instance_id: str = "") -> list[dict[str, str]]:
+        if instance_id:
+            filtered = [e for e in self._logs if e.get("instance_id") in (instance_id, "")]
+            return filtered[-limit:]
         return list(self._logs)[-limit:]
 
+    # ------------------------------------------------------------------
+    # API Key Management & Gateway Verification
+    # ------------------------------------------------------------------
+    def list_api_keys(self) -> dict[str, Any]:
+        return {
+            "require_api_key": self.require_api_key,
+            "keys": [asdict(k) for k in self.api_keys],
+        }
+
+    def create_api_key(
+        self,
+        *,
+        name: str,
+        key: str = "",
+        enabled: bool = True,
+        allowed_models: list[str] | None = None,
+        note: str = "",
+        auto_enable_auth: bool = True,
+    ) -> ApiKeyRecord:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("API Key 名称不能为空")
+        secret = key.strip() or _generate_api_key()
+        if len(secret) < 6:
+            raise ValueError("API Key 长度至少 6 个字符")
+        if any(hmac.compare_digest(existing.key, secret) for existing in self.api_keys):
+            raise ValueError("该 API Key 已存在，请更换或留空自动生成")
+
+        clean_models = [m.strip() for m in (allowed_models or []) if m and m.strip()]
+        record = ApiKeyRecord(
+            id=f"key_{secrets.token_hex(4)}",
+            name=clean_name,
+            key=secret,
+            enabled=bool(enabled),
+            allowed_models=clean_models,
+            note=note.strip(),
+            created_at=self._now_iso(),
+        )
+        self.api_keys.append(record)
+        if auto_enable_auth and len(self.api_keys) == 1:
+            self.require_api_key = True
+        self._save_state()
+        self.emit_log(f"Created API key '{record.name}' ({record.id}).")
+        return record
+
+    def update_api_key(self, key_id: str, patch: dict[str, Any]) -> ApiKeyRecord:
+        record = next((k for k in self.api_keys if k.id == key_id), None)
+        if record is None:
+            raise KeyError(f"API Key 不存在: {key_id}")
+
+        if "name" in patch and patch["name"] is not None:
+            clean_name = str(patch["name"]).strip()
+            if not clean_name:
+                raise ValueError("API Key 名称不能为空")
+            record.name = clean_name
+
+        if patch.get("regenerate"):
+            record.key = _generate_api_key()
+        elif "key" in patch and patch["key"] is not None and str(patch["key"]).strip():
+            new_secret = str(patch["key"]).strip()
+            if len(new_secret) < 6:
+                raise ValueError("API Key 长度至少 6 个字符")
+            if any(k.id != key_id and hmac.compare_digest(k.key, new_secret) for k in self.api_keys):
+                raise ValueError("该 API Key 已被其他记录占用")
+            record.key = new_secret
+
+        if "enabled" in patch and patch["enabled"] is not None:
+            record.enabled = bool(patch["enabled"])
+        if "allowed_models" in patch and patch["allowed_models"] is not None:
+            record.allowed_models = [str(m).strip() for m in patch["allowed_models"] if str(m).strip()]
+        if "note" in patch and patch["note"] is not None:
+            record.note = str(patch["note"]).strip()
+
+        self._save_state()
+        self.emit_log(f"Updated API key '{record.name}' ({record.id}, enabled={record.enabled}).")
+        return record
+
+    def delete_api_key(self, key_id: str) -> None:
+        idx = next((i for i, k in enumerate(self.api_keys) if k.id == key_id), None)
+        if idx is None:
+            raise KeyError(f"API Key 不存在: {key_id}")
+        removed = self.api_keys.pop(idx)
+        self._save_state()
+        self.emit_log(f"Deleted API key '{removed.name}' ({removed.id}).", level="warn")
+
+    def set_require_api_key(self, enabled: bool) -> bool:
+        self.require_api_key = bool(enabled)
+        self._save_state()
+        self.emit_log(f"OpenAI Gateway API Key auth {'ENABLED' if self.require_api_key else 'DISABLED'}.")
+        return self.require_api_key
+
+    def verify_gateway_api_key(self, token: str) -> ApiKeyRecord | None:
+        cleaned = (token or "").strip()
+        matched: ApiKeyRecord | None = None
+        if cleaned:
+            for rec in self.api_keys:
+                if hmac.compare_digest(rec.key, cleaned):
+                    matched = rec
+                    break
+
+        if self.require_api_key:
+            if matched is None:
+                raise PermissionError("Invalid or missing API key")
+            if not matched.enabled:
+                raise PermissionError(f"API key '{matched.name}' is disabled")
+            return matched
+
+        # Auth not strictly required, but reject explicitly disabled keys if provided
+        if matched is not None and not matched.enabled:
+            raise PermissionError(f"API key '{matched.name}' is disabled")
+        return matched
+
+    @staticmethod
+    def check_key_model_access(key_record: ApiKeyRecord | None, inst: ModelInstance) -> bool:
+        if key_record is None or not key_record.allowed_models:
+            return True
+        allowed_lower = {m.lower() for m in key_record.allowed_models}
+        return (
+            inst.id.lower() in allowed_lower
+            or inst.model_alias.lower() in allowed_lower
+            or inst.config.session.lower() in allowed_lower
+        )
+
+    def record_api_key_usage(self, key_record: ApiKeyRecord | None) -> None:
+        if key_record is None:
+            return
+        key_record.request_count += 1
+        key_record.last_used_at = self._now_iso()
+        self._usage_dirty_count += 1
+        if self._usage_dirty_count >= 5:
+            self._usage_dirty_count = 0
+            try:
+                self._save_state()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Multi-Model Instance CRUD & Routing
+    # ------------------------------------------------------------------
+    def _ensure_unique_session(self, desired: str, *, exclude_id: str = "") -> str:
+        base = _slugify_id(desired, fallback="colab-llm")
+        used = {
+            inst.config.session.lower()
+            for inst in self.instances.values()
+            if inst.id != exclude_id
+        }
+        if base.lower() not in used:
+            return base
+        idx = 2
+        while f"{base}-{idx}".lower() in used:
+            idx += 1
+        return f"{base}-{idx}"
+
+    def _ensure_unique_alias(self, desired: str, *, exclude_id: str = "") -> str:
+        base = _slugify_id(desired, fallback="local-model")
+        used = {
+            inst.model_alias.lower()
+            for inst in self.instances.values()
+            if inst.id != exclude_id
+        }
+        if base.lower() not in used:
+            return base
+        idx = 2
+        while f"{base}-{idx}".lower() in used:
+            idx += 1
+        return f"{base}-{idx}"
+
+    def create_instance(self, payload: dict[str, Any]) -> ModelInstance:
+        valid_cfg_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
+        cfg_patch = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+        cfg = DeployConfig(**{k: v for k, v in cfg_patch.items() if k in valid_cfg_keys and v is not None})
+        cfg.api_key = ""  # Managed via multi-API-key store
+
+        raw_session = str(cfg.session or "").strip()
+        if not raw_session or any(i.config.session.lower() == raw_session.lower() for i in self.instances.values()):
+            base_sess = raw_session or f"colab-{_derive_model_alias(cfg.hf_repo, 'llm')[:20]}"
+            cfg.session = self._ensure_unique_session(base_sess)
+
+        desired_id = _slugify_id(str(payload.get("id") or cfg.session), fallback="model")
+        inst_id = desired_id
+        idx = 2
+        while inst_id in self.instances:
+            inst_id = f"{desired_id}-{idx}"
+            idx += 1
+
+        desired_alias = str(payload.get("model_alias") or _derive_model_alias(cfg.hf_repo, inst_id))
+        model_alias = self._ensure_unique_alias(desired_alias)
+        name = str(payload.get("name") or _derive_display_name(cfg.hf_repo, inst_id)).strip() or inst_id
+
+        used_ports = {i.tunnel_port for i in self.instances.values()}
+        tunnel_port = _allocate_tunnel_port(used_ports)
+
+        inst = ModelInstance(
+            id=inst_id,
+            name=name,
+            model_alias=model_alias,
+            config=cfg,
+            tunnel_port=tunnel_port,
+            created_at=self._now_iso(),
+            runtime=InstanceRuntime(updated_at=self._now_iso()),
+        )
+        self.instances[inst_id] = inst
+        if not self.default_instance_id or self.default_instance_id not in self.instances:
+            self.default_instance_id = inst_id
+        self._save_state()
+        self._sync_aggregate_state()
+        self.emit_log(
+            f"Created model instance '{inst.name}' (id={inst.id}, model={inst.model_alias}, session={inst.config.session}, GPU={inst.config.gpu}, tunnel=127.0.0.1:{inst.tunnel_port}).",
+            instance_id=inst.id,
+        )
+        return inst
+
+    def update_instance(self, instance_id: str, patch: dict[str, Any]) -> ModelInstance:
+        inst = self.get_instance(instance_id)
+        cfg_patch = patch.get("config") if isinstance(patch.get("config"), dict) else patch
+        valid_cfg_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
+
+        if "session" in cfg_patch and cfg_patch["session"] is not None:
+            new_sess = _slugify_id(str(cfg_patch["session"]), fallback=inst.config.session)
+            if any(
+                other.id != inst.id and other.config.session.lower() == new_sess.lower()
+                for other in self.instances.values()
+            ):
+                raise ValueError(f"Colab 会话名 '{new_sess}' 已被其他模型实例占用，请更换会话名。")
+            inst.config.session = new_sess
+
+        for k, v in cfg_patch.items():
+            if k in valid_cfg_keys and k not in ("session", "api_key") and v is not None:
+                setattr(inst.config, k, v)
+
+        if "name" in patch and patch["name"] is not None:
+            clean_name = str(patch["name"]).strip()
+            if clean_name:
+                inst.name = clean_name
+
+        if "model_alias" in patch and patch["model_alias"] is not None:
+            new_alias = _slugify_id(str(patch["model_alias"]), fallback=inst.model_alias)
+            if any(
+                other.id != inst.id and other.model_alias.lower() == new_alias.lower()
+                for other in self.instances.values()
+            ):
+                raise ValueError(f"对外模型 ID '{new_alias}' 已被其他模型实例占用。")
+            inst.model_alias = new_alias
+
+        inst.runtime.updated_at = self._now_iso()
+        self._save_state()
+        self._sync_aggregate_state()
+        return inst
+
+    async def delete_instance(self, instance_id: str) -> dict[str, Any]:
+        inst = self.get_instance(instance_id)
+        await self._cancel_active_deploy(inst)
+        async with inst._op_lock:
+            await self._stop_tunnel(inst)
+            colab = self._colab_bin()
+            if inst.config.session in self.state.sessions and (shutil.which(colab) or Path(colab).exists()):
+                self.emit_log(
+                    f"Stopping Colab VM '{inst.config.session}' before removing instance '{inst.name}'...",
+                    level="warn",
+                    instance_id=inst.id,
+                )
+                await self._run_streaming([colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst)
+            self.instances.pop(inst.id, None)
+            if self.default_instance_id == inst.id:
+                self.default_instance_id = next(iter(self.instances), "")
+            self._save_state()
+            self._sync_aggregate_state()
+            self.emit_log(f"Deleted model instance '{inst.name}' ({inst.id}).", level="warn", instance_id=inst.id)
+        try:
+            await self.refresh_status()
+        except Exception:
+            pass
+        return self.snapshot()
+
+    def get_running_instances(self) -> list[ModelInstance]:
+        return [i for i in self.instances.values() if i.runtime.service_accepting_traffic]
+
+    def resolve_gateway_instance(self, requested_model: str | None) -> tuple[ModelInstance | None, str]:
+        running = self.get_running_instances()
+        if not running:
+            return None, "no_running_models"
+
+        req = (requested_model or "").strip()
+        if not req or req.lower() in ("local-model", "default"):
+            primary = self._primary_instance()
+            if primary and primary.runtime.service_accepting_traffic:
+                return primary, "default"
+            return running[0], "default"
+
+        req_low = req.lower()
+        for inst in running:
+            candidates = {
+                inst.model_alias.lower(),
+                inst.id.lower(),
+                inst.name.lower(),
+                inst.config.session.lower(),
+                inst.config.hf_repo.lower(),
+                inst.config.hf_repo.split("/")[-1].lower(),
+            }
+            if req_low in candidates:
+                return inst, "matched"
+
+        # If only one model is running, still allow OpenAI clients that send a fixed model name?
+        # No: explicit unknown model when multiple models exist should return model_not_found so users
+        # notice routing typos; when only 1 model is running and client didn't match, still return clear error
+        # UNLESS it was local-model/default (handled above).
+        return None, "model_not_found"
+
+    # ------------------------------------------------------------------
+    # Colab CLI / Environment Helpers
+    # ------------------------------------------------------------------
     def _colab_bin(self) -> str:
         found = shutil.which("colab")
         if found:
@@ -416,6 +1039,7 @@ class ColabServiceController:
             ssh_keygen = shutil.which("ssh-keygen")
             if ssh_keygen:
                 import subprocess
+
                 subprocess.run(
                     [ssh_keygen, "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "colab-llm-panel"],
                     check=True,
@@ -425,61 +1049,89 @@ class ColabServiceController:
                 self.emit_log(f"Generated SSH keypair: {key_path}")
         return key_path
 
-    def mark_api_activity(self) -> None:
-        self.state.total_api_requests += 1
-        self.state.last_api_activity_ts = time.time()
+    def mark_api_activity(self, instance_id: str | None = None) -> None:
+        try:
+            inst = self.get_instance(instance_id)
+            inst.runtime.total_api_requests += 1
+            inst.runtime.last_api_activity_ts = time.time()
+        except KeyError:
+            pass
+        self._sync_aggregate_state()
 
     async def startup(self) -> None:
-        self.emit_log("Control Plane initialized. Checking Colab CLI status...")
+        self.emit_log(f"Control Plane initialized ({len(self.instances)} model instance(s)). Checking Colab CLI status...")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         try:
             await self.refresh_status()
-            # If user already has the configured active Colab session running, attach tunnel automatically
-            if self.state.authenticated and self.config.session in self.state.sessions:
-                self.emit_log(f"Detected existing active Colab session '{self.config.session}'; attaching tunnel...")
-                await self._ensure_tunnel_running()
-                for _ in range(5):
-                    await asyncio.sleep(2.0)
-                    if await self._probe_tunnel_health():
-                        self.state.phase = "running"
-                        self.state.service_accepting_traffic = True
-                        self.state.remote_healthy = True
-                        self.state.last_api_activity_ts = time.time()
-                        self.emit_log("Attached to live remote llama-server successfully!")
-                        break
+            if self.state.authenticated and self.state.sessions:
+                attach_tasks = [
+                    self._try_attach_existing(inst)
+                    for inst in self.instances.values()
+                    if inst.config.session in self.state.sessions
+                ]
+                if attach_tasks:
+                    await asyncio.gather(*attach_tasks, return_exceptions=True)
         except Exception as exc:
             self.emit_log(f"Initial status check note: {exc}", level="warn")
+
+    async def _try_attach_existing(self, inst: ModelInstance) -> None:
+        self.emit_log(
+            f"Detected existing active Colab session '{inst.config.session}'; attaching tunnel on 127.0.0.1:{inst.tunnel_port}...",
+            instance_id=inst.id,
+        )
+        await self._ensure_tunnel_running(inst)
+        for _ in range(5):
+            await asyncio.sleep(2.0)
+            if await self._probe_tunnel_health(inst):
+                inst.runtime.phase = "running"
+                inst.runtime.service_accepting_traffic = True
+                inst.runtime.remote_healthy = True
+                inst.runtime.last_api_activity_ts = time.time()
+                inst.runtime.updated_at = self._now_iso()
+                self._sync_aggregate_state()
+                self.emit_log(
+                    f"Attached to live remote llama-server for '{inst.name}' ({inst.model_alias})!",
+                    instance_id=inst.id,
+                )
+                break
 
     async def shutdown(self) -> None:
         if self._watchdog_task:
             self._watchdog_task.cancel()
-        await self._stop_tunnel()
+        for inst in list(self.instances.values()):
+            await self._stop_tunnel(inst)
         if self._oauth_proc and self._oauth_proc.returncode is None:
             self._oauth_proc.kill()
+        try:
+            self._save_state()
+        except Exception:
+            pass
 
     async def _watchdog_loop(self) -> None:
         while True:
             await asyncio.sleep(15)
             try:
-                if self.state.tunnel_connected:
-                    self.state.remote_healthy = await self._probe_tunnel_health()
-                else:
-                    self.state.remote_healthy = False
+                for inst in list(self.instances.values()):
+                    if inst.runtime.tunnel_connected:
+                        inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
+                    else:
+                        inst.runtime.remote_healthy = False
 
-                # Idle auto-stop protection
-                idle_min = self.config.idle_stop_minutes
-                if (
-                    idle_min > 0
-                    and self.state.phase in ("running", "paused")
-                    and self.state.last_api_activity_ts > 0
-                ):
-                    idle_elapsed = (time.time() - self.state.last_api_activity_ts) / 60.0
-                    if idle_elapsed >= idle_min:
-                        self.emit_log(
-                            f"Idle timeout reached ({idle_elapsed:.1f}m >= {idle_min}m). Auto-stopping Colab VM to save Compute Units...",
-                            level="warn",
-                        )
-                        await self.stop_service()
+                    idle_min = inst.config.idle_stop_minutes
+                    if (
+                        idle_min > 0
+                        and inst.runtime.phase in ("running", "paused")
+                        and inst.runtime.last_api_activity_ts > 0
+                    ):
+                        idle_elapsed = (time.time() - inst.runtime.last_api_activity_ts) / 60.0
+                        if idle_elapsed >= idle_min:
+                            self.emit_log(
+                                f"Idle timeout reached ({idle_elapsed:.1f}m >= {idle_min}m) for '{inst.name}'. Auto-stopping Colab VM...",
+                                level="warn",
+                                instance_id=inst.id,
+                            )
+                            await self.stop_service(instance_id=inst.id)
+                self._sync_aggregate_state()
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -494,6 +1146,7 @@ class ColabServiceController:
             self.state.authenticated = False
             self.state.last_error = "colab CLI not found in container/environment (running in preview/local-mock mode on Windows host)."
             self.state.updated_at = self._now_iso()
+            self._sync_aggregate_state()
             return self.snapshot()
 
         proc = await asyncio.create_subprocess_exec(
@@ -543,6 +1196,9 @@ class ColabServiceController:
             }
             self.state.gpu_checked_at = self._now_iso()
             self.state.updated_at = self._now_iso()
+            for inst in self.instances.values():
+                inst.runtime.active_gpu = ""
+            self._sync_aggregate_state()
             return self.snapshot()
 
         m_bal = re.search(r"Current balance:\s*([0-9.]+)", output)
@@ -558,16 +1214,19 @@ class ColabServiceController:
             details = await self._list_sessions_detail()
             self.state.sessions_detail = details
             self.state.sessions = [d["name"] for d in details if d["name"] != "?"]
-            cur = next((d for d in details if d["name"] == self.config.session), None)
-            if not cur and details:
-                cur = details[0]
-            self.state.active_gpu = cur["hardware"] if cur else ""
+
+            by_session = {d["name"]: d for d in details}
+            for inst in self.instances.values():
+                sess_info = by_session.get(inst.config.session)
+                inst.runtime.active_gpu = sess_info["hardware"] if sess_info else ""
+                if inst.runtime.tunnel_connected:
+                    inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
+
             await self.check_gpu_availability(quiet=True)
         else:
             self.state.last_error = output.strip()[-400:] if output.strip() else "Failed to query colab usage"
 
-        if self.state.tunnel_connected:
-            self.state.remote_healthy = await self._probe_tunnel_health()
+        self._sync_aggregate_state()
         self.state.updated_at = self._now_iso()
         return self.snapshot()
 
@@ -585,12 +1244,18 @@ class ColabServiceController:
         items: list[dict[str, str]] = []
         for line in text.splitlines():
             clean = line.strip()
-            if not clean or clean.startswith(("Name", "─", "╭", "╰", "│ Name", "No active")):
+            if (
+                not clean
+                or clean.startswith(("Name", "─", "╭", "╰", "│ Name", "No active"))
+                or clean.lower().startswith("[colab] no ")
+            ):
                 continue
             m = re.match(r"^\[([^\]]+)\]\s+(\S+)(.*)$", clean)
             if m:
                 sess_name = m.group(1).strip()
                 endpoint = m.group(2).strip()
+                if sess_name.lower() == "colab" and endpoint.lower() in ("no", "error", "warning"):
+                    continue
                 rest = m.group(3)
                 hw_m = re.search(r"Hardware:\s*([^|]+)", rest)
                 shape_m = re.search(r"Shape:\s*([^|]+)", rest)
@@ -656,7 +1321,6 @@ class ColabServiceController:
             if not quiet:
                 self.emit_log(f"GPU eligibility check warning: {exc}", level="warn")
 
-        # Fallback if colab_cli python API unavailable
         for gpu_key in GPU_PRESETS:
             availability[gpu_key] = {
                 "available": self.state.authenticated,
@@ -669,13 +1333,12 @@ class ColabServiceController:
     async def start_oauth_login(self) -> dict[str, Any]:
         colab = self._colab_bin()
         if not shutil.which(colab) and not Path(colab).exists():
-            raise RuntimeError("`colab` CLI 未在当前环境安装。请在 Docker 容器或 Linux/WSL2 环境中运行。")
+            raise RuntimeError("未检测到 google-colab-cli，请在 Docker 容器或已安装 colab CLI 的 Linux/WSL 环境中运行。")
 
         if self._oauth_proc and self._oauth_proc.returncode is None:
             self._oauth_proc.kill()
             await self._oauth_proc.wait()
 
-        # Clear stale token first so colab reliably prompts a fresh OAuth2 URL
         logout_p = await asyncio.create_subprocess_exec(
             colab, "logout", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=self._base_env()
         )
@@ -753,7 +1416,13 @@ class ColabServiceController:
         return await self.refresh_status()
 
     async def logout(self) -> dict[str, Any]:
-        await self._stop_tunnel()
+        for inst in list(self.instances.values()):
+            await self._stop_tunnel(inst)
+            inst.runtime.service_accepting_traffic = False
+            inst.runtime.remote_healthy = False
+            inst.runtime.active_gpu = ""
+            if inst.runtime.phase in ("running", "paused"):
+                inst.runtime.phase = "idle"
         colab = self._colab_bin()
         if shutil.which(colab) or Path(colab).exists():
             proc = await asyncio.create_subprocess_exec(
@@ -767,21 +1436,18 @@ class ColabServiceController:
         self.state.cu_rate = None
         self.state.active_assignments = 0
         self.state.sessions = []
-        self.state.service_accepting_traffic = False
-        self.state.phase = "idle"
+        self.state.sessions_detail = []
+        self._sync_aggregate_state()
         self.emit_log("Logged out from Google Colab CLI.")
         return self.snapshot()
 
     # ------------------------------------------------------------------
-    # Deploy / Start / Pause / Resume / Stop Lifecycle
+    # Deploy / Start / Pause / Resume / Stop Lifecycle (Per-Instance)
     # ------------------------------------------------------------------
-    def update_config(self, patch: dict[str, Any]) -> DeployConfig:
-        valid_keys = {f.name for f in DeployConfig.__dataclass_fields__.values()}
-        for k, v in patch.items():
-            if k in valid_keys:
-                setattr(self.config, k, v)
-        self._save_config()
-        return self.config
+    def update_config(self, patch: dict[str, Any], instance_id: str | None = None) -> DeployConfig:
+        inst = self.get_instance(instance_id)
+        self.update_instance(inst.id, patch)
+        return inst.config
 
     def _colab_log_path(self) -> Path:
         return Path.home() / ".config" / "colab-cli" / "colab.log"
@@ -791,6 +1457,7 @@ class ColabServiceController:
         log_path: Path,
         start_offset: int,
         stop_event: asyncio.Event,
+        instance_id: str = "",
     ) -> None:
         """Tail colab-cli's internal file log so retries, 503s, and timeouts appear live in the UI."""
         offset = start_offset
@@ -824,7 +1491,7 @@ class ColabServiceController:
                 parsed = _parse_colab_log_line(raw)
                 if parsed is not None:
                     level, msg = parsed
-                    self.emit_log(msg, level=level)
+                    self.emit_log(msg, level=level, instance_id=instance_id)
 
         while not stop_event.is_set():
             _drain_once()
@@ -837,7 +1504,7 @@ class ColabServiceController:
             parsed = _parse_colab_log_line(partial)
             if parsed is not None:
                 level, msg = parsed
-                self.emit_log(msg, level=level)
+                self.emit_log(msg, level=level, instance_id=instance_id)
 
     async def _run_streaming(
         self,
@@ -845,8 +1512,10 @@ class ColabServiceController:
         *,
         capture_summary: bool = False,
         tail_colab_log: bool | None = None,
+        instance_id: str = "",
+        inst: ModelInstance | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        self.emit_log("$ " + " ".join(cmd))
+        self.emit_log("$ " + " ".join(cmd), instance_id=instance_id)
         if tail_colab_log is None:
             tail_colab_log = bool(cmd) and Path(cmd[0]).name == "colab"
 
@@ -858,7 +1527,9 @@ class ColabServiceController:
                 start_offset = log_path.stat().st_size if log_path.exists() else 0
             except OSError:
                 start_offset = 0
-            tail_task = asyncio.create_task(self._tail_colab_log(log_path, start_offset, stop_tail))
+            tail_task = asyncio.create_task(
+                self._tail_colab_log(log_path, start_offset, stop_tail, instance_id=instance_id)
+            )
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -866,15 +1537,16 @@ class ColabServiceController:
             stderr=asyncio.subprocess.STDOUT,
             env=self._base_env(),
         )
-        self._active_proc = proc
+        if inst is not None:
+            inst._active_proc = proc
         summary: dict[str, Any] = {}
         try:
             assert proc.stdout is not None
             async for raw_line in proc.stdout:
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                line = _ANSI_ESCAPE_RE.sub("", raw_line.decode("utf-8", errors="replace")).rstrip("\r\n")
                 if not line:
                     continue
-                self.emit_log(line, level=_classify_stream_level(line))
+                self.emit_log(line, level=_classify_stream_level(line), instance_id=instance_id)
                 if capture_summary and "DEPLOY_SUMMARY=" in line:
                     try:
                         summary = json.loads(line.split("DEPLOY_SUMMARY=", 1)[1].strip())
@@ -892,8 +1564,8 @@ class ColabServiceController:
                     await proc.wait()
             raise
         finally:
-            if self._active_proc is proc:
-                self._active_proc = None
+            if inst is not None and inst._active_proc is proc:
+                inst._active_proc = None
             if tail_task is not None:
                 stop_tail.set()
                 try:
@@ -901,22 +1573,25 @@ class ColabServiceController:
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     tail_task.cancel()
 
-    async def _cancel_active_deploy(self) -> None:
-        """Interrupt an in-progress deploy/start (e.g., stuck GPU allocation retries) before stopping."""
-        proc = self._active_proc
+    async def _cancel_active_deploy(self, inst: ModelInstance) -> None:
+        """Interrupt an in-progress deploy/start for an instance before stopping."""
+        proc = inst._active_proc
         if proc and proc.returncode is None:
             proc.terminate()
-        task = self._deploy_task
+        task = inst._deploy_task
         if task and not task.done():
-            self.emit_log("Cancelling in-progress deployment task...", level="warn")
+            self.emit_log(
+                f"Cancelling in-progress deployment task for '{inst.name}'...",
+                level="warn",
+                instance_id=inst.id,
+            )
             task.cancel()
             try:
                 await asyncio.wait_for(task, timeout=5.0)
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
 
-    def _remote_env_args(self, action: str) -> list[str]:
-        cfg = self.config
+    def _remote_env_args(self, cfg: DeployConfig, action: str) -> list[str]:
         args = [
             "--env", f"ACTION={action}",
             "--env", f"HF_REPO={cfg.hf_repo}",
@@ -933,130 +1608,282 @@ class ColabServiceController:
             args += ["--env", f"HF_TOKEN={cfg.hf_token}"]
         return args
 
-    async def trigger_deploy(self, config_patch: dict[str, Any] | None = None, *, recreate_vm: bool = False) -> dict[str, Any]:
+    async def trigger_deploy(
+        self,
+        config_patch: dict[str, Any] | None = None,
+        *,
+        recreate_vm: bool = False,
+        instance_id: str | None = None,
+    ) -> dict[str, Any]:
+        inst = self.get_instance(instance_id)
         if config_patch:
-            self.update_config(config_patch)
-        if self._deploy_task and not self._deploy_task.done():
-            raise RuntimeError("已有部署/启动任务正在执行，请等待完成。")
-        self._deploy_task = asyncio.create_task(self._deploy_worker(action="deploy", recreate_vm=recreate_vm))
-        return {"started": True, "phase": "deploying"}
+            self.update_instance(inst.id, config_patch)
+        if inst._deploy_task and not inst._deploy_task.done():
+            raise RuntimeError(f"模型实例「{inst.name}」已有部署/启动任务正在执行，请等待完成。")
+        inst._deploy_task = asyncio.create_task(
+            self._deploy_worker(inst, action="deploy", recreate_vm=recreate_vm)
+        )
+        return {"started": True, "phase": "deploying", "instance_id": inst.id}
 
-    async def trigger_start(self) -> dict[str, Any]:
-        if self._deploy_task and not self._deploy_task.done():
-            raise RuntimeError("已有部署/启动任务正在执行，请等待完成。")
-        self._deploy_task = asyncio.create_task(self._deploy_worker(action="start", recreate_vm=False))
-        return {"started": True, "phase": "starting"}
+    async def trigger_start(self, instance_id: str | None = None) -> dict[str, Any]:
+        inst = self.get_instance(instance_id)
+        if inst._deploy_task and not inst._deploy_task.done():
+            raise RuntimeError(f"模型实例「{inst.name}」已有部署/启动任务正在执行，请等待完成。")
+        inst._deploy_task = asyncio.create_task(
+            self._deploy_worker(inst, action="start", recreate_vm=False)
+        )
+        return {"started": True, "phase": "starting", "instance_id": inst.id}
 
-    async def _deploy_worker(self, *, action: str, recreate_vm: bool) -> None:
-        async with self._op_lock:
+    async def _deploy_worker(self, inst: ModelInstance, *, action: str, recreate_vm: bool) -> None:
+        async with inst._op_lock:
             colab = self._colab_bin()
-            cfg = self.config
-            self.state.phase = "deploying" if action == "deploy" else "starting"
-            self.state.last_error = ""
-            self.state.updated_at = self._now_iso()
+            cfg = inst.config
+            inst.runtime.phase = "deploying" if action == "deploy" else "starting"
+            inst.runtime.last_error = ""
+            inst.runtime.updated_at = self._now_iso()
+            self._sync_aggregate_state()
             try:
                 self._ensure_ssh_key()
                 sessions = await self._list_sessions()
                 if recreate_vm and cfg.session in sessions:
-                    self.emit_log(f"Recreating VM: stopping existing session '{cfg.session}'...")
-                    await self._stop_tunnel()
-                    await self._run_streaming([colab, "stop", "-s", cfg.session])
+                    self.emit_log(
+                        f"Recreating VM for '{inst.name}': stopping existing session '{cfg.session}'...",
+                        instance_id=inst.id,
+                    )
+                    await self._stop_tunnel(inst)
+                    await self._run_streaming(
+                        [colab, "stop", "-s", cfg.session], instance_id=inst.id, inst=inst
+                    )
                     sessions = await self._list_sessions()
 
                 if cfg.session not in sessions:
-                    self.emit_log(f"Provisioning Colab GPU runtime: session={cfg.session}, gpu={cfg.gpu}...")
-                    rc, _ = await self._run_streaming([colab, "new", "-s", cfg.session, "--gpu", cfg.gpu])
+                    self.emit_log(
+                        f"Provisioning Colab GPU runtime for '{inst.name}': session={cfg.session}, gpu={cfg.gpu}...",
+                        instance_id=inst.id,
+                    )
+                    rc, _ = await self._run_streaming(
+                        [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
+                        instance_id=inst.id,
+                        inst=inst,
+                    )
                     if rc != 0:
                         raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc})")
                 else:
-                    self.emit_log(f"Reusing active Colab session '{cfg.session}'")
+                    self.emit_log(
+                        f"Reusing active Colab session '{cfg.session}' for '{inst.name}'",
+                        instance_id=inst.id,
+                    )
 
-                # If action == "start" and tunnel + remote llama-server already healthy, fast resume!
                 if action == "start":
-                    await self._ensure_tunnel_running()
+                    await self._ensure_tunnel_running(inst)
                     await asyncio.sleep(2.0)
-                    if await self._probe_tunnel_health():
-                        self.state.service_accepting_traffic = True
-                        self.state.remote_healthy = True
-                        self.state.phase = "running"
-                        self.state.last_api_activity_ts = time.time()
-                        self.emit_log("Service resumed immediately (remote llama-server already healthy).")
+                    if await self._probe_tunnel_health(inst):
+                        inst.runtime.service_accepting_traffic = True
+                        inst.runtime.remote_healthy = True
+                        inst.runtime.phase = "running"
+                        inst.runtime.last_api_activity_ts = time.time()
+                        inst.runtime.updated_at = self._now_iso()
+                        self._sync_aggregate_state()
+                        self.emit_log(
+                            f"Service '{inst.name}' resumed immediately (remote llama-server already healthy).",
+                            instance_id=inst.id,
+                        )
                         await self.refresh_status()
                         return
 
+                if action == "deploy":
+                    await self._maybe_upload_cached_llama(inst)
+
                 cmd = [
                     colab, "exec", "-s", cfg.session, "--timeout", "0",
-                    *self._remote_env_args(action),
+                    *self._remote_env_args(cfg, action),
                     "-f", str(REMOTE_SCRIPT),
                 ]
-                rc, summary = await self._run_streaming(cmd, capture_summary=True)
+                rc, summary = await self._run_streaming(
+                    cmd, capture_summary=True, instance_id=inst.id, inst=inst
+                )
                 if rc != 0:
                     raise RuntimeError(f"Remote {action} script failed with exit code {rc}")
 
-                if summary:
-                    self.state.deploy_summary = summary
-                    self._save_config()
+                if action == "deploy":
+                    await self._maybe_cache_compiled_llama(inst)
 
-                await self._ensure_tunnel_running()
-                # Wait up to 20s for tunnel to pass health check
+                if summary:
+                    inst.runtime.deploy_summary = summary
+                    self._save_state()
+
+                await self._ensure_tunnel_running(inst)
                 for _ in range(10):
-                    if await self._probe_tunnel_health():
+                    if await self._probe_tunnel_health(inst):
                         break
                     await asyncio.sleep(2.0)
 
-                self.state.remote_healthy = await self._probe_tunnel_health()
-                self.state.service_accepting_traffic = True
-                self.state.phase = "running"
-                self.state.last_api_activity_ts = time.time()
-                self.emit_log("Model deployment & OpenAI API Gateway are LIVE!")
+                inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
+                inst.runtime.service_accepting_traffic = True
+                inst.runtime.phase = "running"
+                inst.runtime.last_api_activity_ts = time.time()
+                inst.runtime.updated_at = self._now_iso()
+                self._sync_aggregate_state()
+                self.emit_log(
+                    f"Model '{inst.name}' (model={inst.model_alias}) is LIVE on OpenAI API Gateway!",
+                    instance_id=inst.id,
+                )
                 await self.refresh_status()
             except asyncio.CancelledError:
-                self.state.phase = "stopped"
-                self.emit_log("Deployment/start task cancelled.", level="warn")
+                inst.runtime.phase = "stopped"
+                inst.runtime.updated_at = self._now_iso()
+                self._sync_aggregate_state()
+                self.emit_log(
+                    f"Deployment/start task cancelled for '{inst.name}'.",
+                    level="warn",
+                    instance_id=inst.id,
+                )
                 raise
             except Exception as exc:
-                self.state.phase = "error"
-                self.state.last_error = str(exc)
-                self.emit_log(f"Operation failed: {exc}", level="error")
+                inst.runtime.phase = "error"
+                inst.runtime.last_error = str(exc)
+                inst.runtime.updated_at = self._now_iso()
+                self.state.last_error = f"[{inst.name}] {exc}"
+                self._sync_aggregate_state()
+                self.emit_log(f"Operation failed ({inst.name}): {exc}", level="error", instance_id=inst.id)
             finally:
-                self.state.updated_at = self._now_iso()
+                inst.runtime.updated_at = self._now_iso()
+                self._sync_aggregate_state()
 
-    async def pause_service(self, *, stop_remote_server: bool = False) -> dict[str, Any]:
-        async with self._op_lock:
-            self.state.service_accepting_traffic = False
-            self.state.phase = "paused"
-            self.emit_log("Paused OpenAI API Gateway traffic (returning HTTP 503 to clients).")
+    def _bin_cache_path(self, gpu: str) -> Path:
+        safe_gpu = re.sub(r"[^A-Za-z0-9_-]+", "", (gpu or "L4").upper()) or "L4"
+        return BIN_CACHE_DIR / f"llama-server-{safe_gpu}.gz"
+
+    async def _maybe_upload_cached_llama(self, inst: ModelInstance) -> None:
+        gpu = (inst.runtime.active_gpu or inst.config.gpu or "L4").upper()
+        cache_file = self._bin_cache_path(gpu)
+        if not cache_file.exists() or cache_file.stat().st_size < 1_000_000:
+            return
+        colab = self._colab_bin()
+        size_mb = cache_file.stat().st_size / (1024 * 1024)
+        self.emit_log(
+            f"Found cached prebuilt llama-server for {gpu} ({size_mb:.1f} MB). Uploading to skip CUDA compile...",
+            instance_id=inst.id,
+        )
+        try:
+            rc, _ = await self._run_streaming(
+                [colab, "upload", "-s", inst.config.session, str(cache_file), "/content/llama-server-cached.gz"],
+                instance_id=inst.id,
+                inst=inst,
+            )
+            if rc != 0:
+                self.emit_log(
+                    f"Prebuilt binary upload exited with code {rc}; will compile on Colab instead.",
+                    level="warn",
+                    instance_id=inst.id,
+                )
+        except Exception as exc:
+            self.emit_log(f"Prebuilt binary upload skipped: {exc}", level="warn", instance_id=inst.id)
+
+    async def _maybe_cache_compiled_llama(self, inst: ModelInstance) -> None:
+        gpu = (inst.runtime.active_gpu or inst.config.gpu or "L4").upper()
+        cache_file = self._bin_cache_path(gpu)
+        if cache_file.exists() and cache_file.stat().st_size > 1_000_000:
+            return
+        colab = self._colab_bin()
+        BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_raw = BIN_CACHE_DIR / f".tmp-llama-server-{gpu}-{secrets.token_hex(4)}"
+        tmp_gz = BIN_CACHE_DIR / f".tmp-llama-server-{gpu}-{secrets.token_hex(4)}.gz"
+        self.emit_log(
+            f"Caching compiled llama-server binary for {gpu} into persistent /data/bin_cache for instant future deploys...",
+            instance_id=inst.id,
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                colab, "download", "-s", inst.config.session,
+                "/content/llama.cpp/build/bin/llama-server", str(tmp_raw),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._base_env(),
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=180)
+            if proc.returncode == 0 and tmp_raw.exists() and tmp_raw.stat().st_size > 1_000_000:
+                def _compress() -> float:
+                    with tmp_raw.open("rb") as src, gzip.open(tmp_gz, "wb", compresslevel=5) as dst:
+                        shutil.copyfileobj(src, dst)
+                    tmp_gz.replace(cache_file)
+                    return cache_file.stat().st_size / (1024 * 1024)
+
+                mb = await asyncio.to_thread(_compress)
+                self.emit_log(
+                    f"Saved prebuilt llama-server cache for {gpu} ({mb:.1f} MB). Future {gpu} VMs will skip compilation!",
+                    instance_id=inst.id,
+                )
+        except Exception as exc:
+            self.emit_log(f"Binary cache save skipped: {exc}", level="warn", instance_id=inst.id)
+        finally:
+            tmp_raw.unlink(missing_ok=True)
+            tmp_gz.unlink(missing_ok=True)
+
+    async def pause_service(
+        self, *, stop_remote_server: bool = False, instance_id: str | None = None
+    ) -> dict[str, Any]:
+        inst = self.get_instance(instance_id)
+        async with inst._op_lock:
+            inst.runtime.service_accepting_traffic = False
+            inst.runtime.phase = "paused"
+            self._sync_aggregate_state()
+            self.emit_log(
+                f"Paused OpenAI traffic for '{inst.name}' (model={inst.model_alias}).",
+                instance_id=inst.id,
+            )
             if stop_remote_server:
                 colab = self._colab_bin()
-                cfg = self.config
-                self.emit_log("Stopping remote llama-server to release GPU VRAM (keeping Colab VM & cached files)...")
+                self.emit_log(
+                    f"Stopping remote llama-server for '{inst.name}' to release GPU VRAM...",
+                    instance_id=inst.id,
+                )
                 rc, _ = await self._run_streaming(
-                    [colab, "exec", "-s", cfg.session, "--timeout", "60", *self._remote_env_args("stop_server"), "-f", str(REMOTE_SCRIPT)]
+                    [
+                        colab, "exec", "-s", inst.config.session, "--timeout", "60",
+                        *self._remote_env_args(inst.config, "stop_server"),
+                        "-f", str(REMOTE_SCRIPT),
+                    ],
+                    instance_id=inst.id,
+                    inst=inst,
                 )
                 if rc == 0:
-                    self.state.remote_healthy = False
-                    self.emit_log("Remote llama-server stopped; VM stays warm for ~20s fast resume.")
-            self.state.updated_at = self._now_iso()
+                    inst.runtime.remote_healthy = False
+                    self.emit_log(
+                        f"Remote llama-server stopped for '{inst.name}'; VM stays warm for fast resume.",
+                        instance_id=inst.id,
+                    )
+            inst.runtime.updated_at = self._now_iso()
+            self._sync_aggregate_state()
             return self.snapshot()
 
-    async def stop_service(self) -> dict[str, Any]:
-        await self._cancel_active_deploy()
-        async with self._op_lock:
-            self.state.phase = "stopping"
-            self.state.service_accepting_traffic = False
-            self.state.remote_healthy = False
-            await self._stop_tunnel()
+    async def stop_service(self, instance_id: str | None = None) -> dict[str, Any]:
+        inst = self.get_instance(instance_id)
+        await self._cancel_active_deploy(inst)
+        async with inst._op_lock:
+            inst.runtime.phase = "stopping"
+            inst.runtime.service_accepting_traffic = False
+            inst.runtime.remote_healthy = False
+            self._sync_aggregate_state()
+            await self._stop_tunnel(inst)
 
             colab = self._colab_bin()
-            cfg = self.config
             if shutil.which(colab) or Path(colab).exists():
-                self.emit_log(f"Terminating Colab VM session '{cfg.session}' to stop Compute Units billing...")
-                await self._run_streaming([colab, "stop", "-s", cfg.session])
+                self.emit_log(
+                    f"Terminating Colab VM session '{inst.config.session}' for '{inst.name}'...",
+                    instance_id=inst.id,
+                )
+                await self._run_streaming(
+                    [colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst
+                )
 
-            self.state.phase = "stopped"
-            self.state.deploy_summary = {}
-            self.state.updated_at = self._now_iso()
-            self.emit_log("Colab VM released. Billing rate is now 0.00 CU/hr.")
+            inst.runtime.phase = "stopped"
+            inst.runtime.active_gpu = ""
+            inst.runtime.deploy_summary = {}
+            inst.runtime.updated_at = self._now_iso()
+            self._save_state()
+            self._sync_aggregate_state()
+            self.emit_log(f"Colab VM released for '{inst.name}'.", instance_id=inst.id)
             try:
                 await self.refresh_status()
             except Exception:
@@ -1065,50 +1892,66 @@ class ColabServiceController:
 
     async def stop_all_sessions(self) -> dict[str, Any]:
         """Emergency kill-switch: stop ALL active Colab assignments (`colab stop --all`)."""
-        await self._cancel_active_deploy()
-        async with self._op_lock:
-            self.state.phase = "stopping"
-            self.state.service_accepting_traffic = False
-            self.state.remote_healthy = False
-            await self._stop_tunnel()
-            colab = self._colab_bin()
-            if shutil.which(colab) or Path(colab).exists():
-                self.emit_log("Emergency stop: terminating ALL active Colab sessions (`colab stop --all`)...", level="warn")
-                await self._run_streaming([colab, "stop", "--all"])
-            self.state.phase = "stopped"
-            self.state.deploy_summary = {}
-            self.state.active_gpu = ""
-            self.state.sessions = []
-            self.state.sessions_detail = []
-            self.state.updated_at = self._now_iso()
-            self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
-            try:
-                await self.refresh_status()
-            except Exception:
-                pass
-            return self.snapshot()
+        for inst in list(self.instances.values()):
+            await self._cancel_active_deploy(inst)
+            await self._stop_tunnel(inst)
+            inst.runtime.phase = "stopping"
+            inst.runtime.service_accepting_traffic = False
+            inst.runtime.remote_healthy = False
+        self._sync_aggregate_state()
 
-    async def reconnect_tunnel(self) -> dict[str, Any]:
-        """Restart the WebSocket-SSH port forward without restarting remote llama-server."""
-        self.emit_log("Reconnecting internal SSH tunnel on demand...")
-        await self._stop_tunnel()
-        await self._ensure_tunnel_running()
-        for _ in range(6):
-            await asyncio.sleep(1.5)
-            if await self._probe_tunnel_health():
-                self.state.remote_healthy = True
-                if self.state.phase in ("idle", "error"):
-                    self.state.phase = "running"
-                    self.state.service_accepting_traffic = True
-                self.emit_log("SSH tunnel reconnected and upstream /health is OK.")
-                break
-        self.state.updated_at = self._now_iso()
+        colab = self._colab_bin()
+        if shutil.which(colab) or Path(colab).exists():
+            self.emit_log("Emergency stop: terminating ALL active Colab sessions (`colab stop --all`)...", level="warn")
+            await self._run_streaming([colab, "stop", "--all"])
+
+        for inst in list(self.instances.values()):
+            inst.runtime.phase = "stopped"
+            inst.runtime.deploy_summary = {}
+            inst.runtime.active_gpu = ""
+            inst.runtime.updated_at = self._now_iso()
+
+        self.state.sessions = []
+        self.state.sessions_detail = []
+        self._save_state()
+        self._sync_aggregate_state()
+        self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
+        try:
+            await self.refresh_status()
+        except Exception:
+            pass
         return self.snapshot()
 
-    async def fetch_remote_telemetry(self) -> dict[str, Any]:
+    async def reconnect_tunnel(self, instance_id: str | None = None) -> dict[str, Any]:
+        """Restart the WebSocket-SSH port forward for a specific model instance."""
+        inst = self.get_instance(instance_id)
+        self.emit_log(
+            f"Reconnecting internal SSH tunnel for '{inst.name}' (127.0.0.1:{inst.tunnel_port})...",
+            instance_id=inst.id,
+        )
+        await self._stop_tunnel(inst)
+        await self._ensure_tunnel_running(inst)
+        for _ in range(6):
+            await asyncio.sleep(1.5)
+            if await self._probe_tunnel_health(inst):
+                inst.runtime.remote_healthy = True
+                if inst.runtime.phase in ("idle", "error", "stopped"):
+                    inst.runtime.phase = "running"
+                    inst.runtime.service_accepting_traffic = True
+                self.emit_log(
+                    f"SSH tunnel reconnected for '{inst.name}' and upstream /health is OK.",
+                    instance_id=inst.id,
+                )
+                break
+        inst.runtime.updated_at = self._now_iso()
+        self._sync_aggregate_state()
+        return self.snapshot()
+
+    async def fetch_remote_telemetry(self, instance_id: str | None = None) -> dict[str, Any]:
         """Fetch live nvidia-smi, disk space, cached models, and tail of llama-server.log via colab ssh."""
+        inst = self.get_instance(instance_id)
         colab = self._colab_bin()
-        session = self.config.session
+        session = inst.config.session
         script = (
             "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu "
             "--format=csv,noheader,nounits 2>/dev/null || echo 'NO_GPU'; "
@@ -1149,6 +1992,8 @@ class ColabServiceController:
         except ValueError:
             log_tail = raw.strip()
         return {
+            "instance_id": inst.id,
+            "instance_name": inst.name,
             "session": session,
             "gpu": gpu_info,
             "disk": disk_line,
@@ -1157,15 +2002,16 @@ class ColabServiceController:
             "fetched_at": self._now_iso(),
         }
 
-    async def inspect_hf_repo(self, repo_id: str) -> dict[str, Any]:
+    async def inspect_hf_repo(self, repo_id: str, hf_token: str = "") -> dict[str, Any]:
         """List available .gguf files and exact sizes in any Hugging Face repository."""
         repo_id = repo_id.strip()
         if not repo_id or "/" not in repo_id:
             raise ValueError("请输入有效的 Hugging Face 仓库名，格式为 owner/repo")
         url = f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true"
-        headers = {"User-Agent": "colab-llm-panel/2.0"}
-        if self.config.hf_token:
-            headers["Authorization"] = f"Bearer {self.config.hf_token}"
+        headers = {"User-Agent": "colab-llm-panel/2.1"}
+        token = hf_token.strip() or self.config.hf_token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             r = await client.get(url, headers=headers)
             if r.status_code == 404:
@@ -1184,40 +2030,42 @@ class ColabServiceController:
         return {"repo": repo_id, "count": len(files), "files": files}
 
     # ------------------------------------------------------------------
-    # Auto-Reconnecting SSH Tunnel
+    # Auto-Reconnecting SSH Tunnels (Per-Instance)
     # ------------------------------------------------------------------
-    async def _ensure_tunnel_running(self) -> None:
-        if self._tunnel_task and not self._tunnel_task.done():
+    async def _ensure_tunnel_running(self, inst: ModelInstance) -> None:
+        if inst._tunnel_task and not inst._tunnel_task.done():
             return
-        self._tunnel_task = asyncio.create_task(self._tunnel_supervisor())
+        inst._tunnel_task = asyncio.create_task(self._tunnel_supervisor(inst))
 
-    async def _stop_tunnel(self) -> None:
-        if self._tunnel_task:
-            self._tunnel_task.cancel()
+    async def _stop_tunnel(self, inst: ModelInstance) -> None:
+        if inst._tunnel_task:
+            inst._tunnel_task.cancel()
             try:
-                await self._tunnel_task
+                await inst._tunnel_task
             except asyncio.CancelledError:
                 pass
-            self._tunnel_task = None
-        if self._tunnel_proc and self._tunnel_proc.returncode is None:
-            self._tunnel_proc.terminate()
+            inst._tunnel_task = None
+        if inst._tunnel_proc and inst._tunnel_proc.returncode is None:
+            inst._tunnel_proc.terminate()
             try:
-                await asyncio.wait_for(self._tunnel_proc.wait(), timeout=5)
+                await asyncio.wait_for(inst._tunnel_proc.wait(), timeout=5)
             except asyncio.TimeoutError:
-                self._tunnel_proc.kill()
-        self._tunnel_proc = None
-        self.state.tunnel_connected = False
+                inst._tunnel_proc.kill()
+        inst._tunnel_proc = None
+        inst.runtime.tunnel_connected = False
+        self._sync_aggregate_state()
 
-    async def _tunnel_supervisor(self) -> None:
+    async def _tunnel_supervisor(self, inst: ModelInstance) -> None:
         colab = self._colab_bin()
         key_path = self._ensure_ssh_key()
         while True:
-            session = self.config.session
+            session = inst.config.session
+            local_port = inst.tunnel_port
             proxy_cmd = f"{colab} ssh --proxy-mode --force -s {session}"
             ssh_cmd = [
                 "ssh",
                 "-N",
-                "-L", f"127.0.0.1:{INTERNAL_TUNNEL_PORT}:127.0.0.1:{REMOTE_LLAMA_PORT}",
+                "-L", f"127.0.0.1:{local_port}:127.0.0.1:{REMOTE_LLAMA_PORT}",
                 "-i", str(key_path),
                 "-o", f"ProxyCommand={proxy_cmd}",
                 "-o", "StrictHostKeyChecking=no",
@@ -1227,56 +2075,71 @@ class ColabServiceController:
                 "-o", "ServerAliveCountMax=3",
                 "root@colab-runtime",
             ]
-            self.emit_log(f"Starting internal SSH tunnel 127.0.0.1:{INTERNAL_TUNNEL_PORT} -> Colab({session}):{REMOTE_LLAMA_PORT}")
+            self.emit_log(
+                f"Starting internal SSH tunnel 127.0.0.1:{local_port} -> Colab({session}):{REMOTE_LLAMA_PORT}",
+                instance_id=inst.id,
+            )
             try:
-                self._tunnel_proc = await asyncio.create_subprocess_exec(
+                inst._tunnel_proc = await asyncio.create_subprocess_exec(
                     *ssh_cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     env=self._base_env(),
                 )
-                self.state.tunnel_connected = True
-                assert self._tunnel_proc.stdout is not None
-                async for raw in self._tunnel_proc.stdout:
+                inst.runtime.tunnel_connected = True
+                self._sync_aggregate_state()
+                assert inst._tunnel_proc.stdout is not None
+                async for raw in inst._tunnel_proc.stdout:
                     line = raw.decode("utf-8", errors="replace").strip()
                     if line and "Permanently added" not in line:
-                        self.emit_log(f"[tunnel] {line}")
-                rc = await self._tunnel_proc.wait()
-                self.state.tunnel_connected = False
-                self.emit_log(f"SSH tunnel exited (code {rc}). Reconnecting in 4s...", level="warn")
+                        self.emit_log(f"[tunnel:{inst.id}] {line}", instance_id=inst.id)
+                rc = await inst._tunnel_proc.wait()
+                inst.runtime.tunnel_connected = False
+                self._sync_aggregate_state()
+                self.emit_log(
+                    f"SSH tunnel for '{inst.name}' exited (code {rc}). Reconnecting in 4s...",
+                    level="warn",
+                    instance_id=inst.id,
+                )
                 await asyncio.sleep(4)
             except asyncio.CancelledError:
-                if self._tunnel_proc and self._tunnel_proc.returncode is None:
-                    self._tunnel_proc.terminate()
-                self.state.tunnel_connected = False
+                if inst._tunnel_proc and inst._tunnel_proc.returncode is None:
+                    inst._tunnel_proc.terminate()
+                inst.runtime.tunnel_connected = False
+                self._sync_aggregate_state()
                 raise
             except Exception as exc:
-                self.state.tunnel_connected = False
-                self.emit_log(f"SSH tunnel error: {exc}. Retrying in 5s...", level="error")
+                inst.runtime.tunnel_connected = False
+                self._sync_aggregate_state()
+                self.emit_log(
+                    f"SSH tunnel error ({inst.name}): {exc}. Retrying in 5s...",
+                    level="error",
+                    instance_id=inst.id,
+                )
                 await asyncio.sleep(5)
 
-    async def _probe_tunnel_health(self) -> bool:
+    async def _probe_tunnel_health(self, inst: ModelInstance | None = None) -> bool:
+        target = inst or self._primary_instance()
+        if target is None:
+            return False
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                r = await client.get(f"http://127.0.0.1:{INTERNAL_TUNNEL_PORT}/health")
+                r = await client.get(f"http://127.0.0.1:{target.tunnel_port}/health")
                 return r.status_code == 200 and '"ok"' in r.text
         except Exception:
             return False
 
     def snapshot(self) -> dict[str, Any]:
-        idle_remaining: int | None = None
-        if (
-            self.config.idle_stop_minutes > 0
-            and self.state.phase in ("running", "paused")
-            and self.state.last_api_activity_ts > 0
-        ):
-            elapsed = time.time() - self.state.last_api_activity_ts
-            idle_remaining = max(0, int(self.config.idle_stop_minutes * 60 - elapsed))
-
+        self._sync_aggregate_state()
+        primary = self._primary_instance()
         return {
             "state": asdict(self.state),
-            "config": asdict(self.config),
-            "idle_remaining_seconds": idle_remaining,
+            "config": asdict(primary.config) if primary else asdict(DeployConfig()),
+            "default_instance_id": self.default_instance_id,
+            "instances": [inst.to_snapshot_dict() for inst in self.instances.values()],
+            "require_api_key": self.require_api_key,
+            "api_keys": [asdict(k) for k in self.api_keys],
+            "idle_remaining_seconds": primary.idle_remaining_seconds() if primary else None,
             "presets": {
                 "gpus": GPU_PRESETS,
                 "quants": QUANT_OPTIONS,
