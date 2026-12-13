@@ -300,9 +300,9 @@ def resolve_local_model(quant: str) -> tuple[Path | None, Path | None]:
 
 
 def download_model(quant: str) -> tuple[Path, Path | None]:
-    log("Ensuring huggingface_hub + hf_transfer are installed...")
-    run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub", "hf_transfer"])
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    log("Ensuring huggingface_hub is installed...")
+    run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"])
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 
     from huggingface_hub import hf_hub_download, list_repo_files
 

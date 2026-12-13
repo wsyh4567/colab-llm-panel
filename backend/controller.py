@@ -1093,7 +1093,14 @@ class ColabServiceController:
                     f"Attached to live remote llama-server for '{inst.name}' ({inst.model_alias})!",
                     instance_id=inst.id,
                 )
-                break
+                return
+        # Session VM is alive, but llama-server is not listening yet: close idle tunnel to avoid probe spam
+        await self._stop_tunnel(inst)
+        self.emit_log(
+            f"Colab session '{inst.config.session}' is active ({inst.runtime.active_gpu or inst.config.gpu}), but llama-server is not running yet. Click Deploy/Start to launch.",
+            level="info",
+            instance_id=inst.id,
+        )
 
     async def shutdown(self) -> None:
         if self._watchdog_task:
@@ -2095,8 +2102,13 @@ class ColabServiceController:
                 assert inst._tunnel_proc.stdout is not None
                 async for raw in inst._tunnel_proc.stdout:
                     line = raw.decode("utf-8", errors="replace").strip()
-                    if line and "Permanently added" not in line:
-                        self.emit_log(f"[tunnel:{inst.id}] {line}", instance_id=inst.id)
+                    if (
+                        not line
+                        or "Permanently added" in line
+                        or "open failed: connect failed: Connection refused" in line
+                    ):
+                        continue
+                    self.emit_log(f"[tunnel:{inst.id}] {line}", instance_id=inst.id)
                 rc = await inst._tunnel_proc.wait()
                 inst.runtime.tunnel_connected = False
                 self._sync_aggregate_state()

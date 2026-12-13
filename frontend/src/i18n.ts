@@ -535,6 +535,10 @@ const LOG_ZH_RULES: Array<[RegExp, string | ((...args: string[]) => string)]> = 
     '已成功挂载远端运行中的模型「$1」（$2）！',
   ],
   [
+    /^Colab session '([^']+)' is active \(([^)]+)\), but llama-server is not running yet\. Click Deploy\/Start to launch\.$/,
+    '检测到 Colab 会话「$1」（$2）在线，但远端 llama-server 尚未启动，请点击「部署」直接启动（将复用已编译程序）。',
+  ],
+  [
     /^Service '([^']+)' resumed immediately \(remote llama-server already healthy\)\.$/,
     '模型「$1」已秒级恢复服务（远端 llama-server 运行正常）。',
   ],
