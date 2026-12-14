@@ -57,6 +57,35 @@ const summary = computed(() => analytics.value?.summary)
 const totalErrors = computed(
   () => (summary.value?.status_breakdown?.['4xx'] || 0) + (summary.value?.status_breakdown?.['5xx'] || 0)
 )
+const orphanedSessions = computed(() =>
+  (state.value?.sessions_detail || []).filter((s) => Boolean(s.orphaned))
+)
+const releasingOrphans = ref(false)
+
+async function releaseAllOrphans() {
+  if (!orphanedSessions.value.length) return
+  releasingOrphans.value = true
+  try {
+    let lastSnap: any = null
+    for (const s of orphanedSessions.value) {
+      const accId = s.account_id || accounts.value[0]?.id || 'default'
+      lastSnap = await api.stopAccountSession(accId, {
+        target: '',
+        endpoint: s.endpoint || s.name,
+      })
+    }
+    if (lastSnap) applySnapshot(lastSnap, false)
+    message.success(
+      locale.value === 'zh'
+        ? '已释放所有孤儿云端 GPU 会话并停止计费'
+        : 'Released all orphaned cloud GPU sessions'
+    )
+  } catch (err: any) {
+    message.error(err.message || (locale.value === 'zh' ? '释放失败' : 'Release failed'))
+  } finally {
+    releasingOrphans.value = false
+  }
+}
 
 const rangeOptions = computed(() =>
   locale.value === 'zh'
@@ -358,6 +387,29 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
       <n-button size="small" type="primary" @click="router.push({ name: 'accounts' })">
         <template #icon><n-icon><PeopleOutline /></n-icon></template>
         {{ t('overview.goAccounts') }}
+      </n-button>
+    </div>
+
+    <!-- Orphaned / Unmanaged Cloud GPU Billing Warning -->
+    <div v-if="orphanedSessions.length > 0" class="v-surface onboard-banner orphan-banner">
+      <div class="onboard-left">
+        <span class="status-dot error" />
+        <div>
+          <div class="onboard-title">
+            {{
+              locale === 'zh'
+                ? `检测到 ${orphanedSessions.length} 个未托管的孤儿/网页端 Colab GPU 正在计费（${(state.cu_rate || 0).toFixed(2)} CU/时）`
+                : `${orphanedSessions.length} orphaned/web Colab GPU session(s) still billing (${(state.cu_rate || 0).toFixed(2)} CU/hr)`
+            }}
+          </div>
+          <div class="onboard-desc mono">
+            {{ orphanedSessions.map((s) => `${s.endpoint || s.name} (${s.hardware || 'GPU'})`).join(' · ') }}
+          </div>
+        </div>
+      </div>
+      <n-button size="small" type="error" :loading="releasingOrphans" @click="releaseAllOrphans">
+        <template #icon><n-icon><PowerOutline /></n-icon></template>
+        {{ locale === 'zh' ? '一键释放孤儿 GPU' : 'Release Orphaned GPU' }}
       </n-button>
     </div>
 
@@ -731,6 +783,11 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
+}
+
+.orphan-banner {
+  border-color: var(--status-err-soft);
+  background: var(--status-err-soft);
 }
 
 .onboard-left {

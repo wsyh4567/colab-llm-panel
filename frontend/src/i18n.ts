@@ -686,6 +686,18 @@ const LOG_ZH_RULES: Array<[RegExp, string | ((...args: string[]) => string)]> = 
     'HTTP 412 自动诊断（账号「$1」）：Google 云端当前活跃会话数为 0（余额 $2 CU）。这并非并发会话上限，而是 Google Colab 对 $3 触发了临时算力池容量限制、动态用量上限或冷却限流。建议稍等重试、切换其他显卡，或更换其他 Colab 账号。',
   ],
   [
+    /^Detected (\d+) orphaned remote Colab VM\(s\) blocking allocation \[(.+?)\]; auto-releasing and retrying once\.\.\.$/,
+    '检测到 $1 个残余孤儿 Colab VM 占用并发配额 [$2]，正在自动调用 Google Colab API 强制释放并重试分配...',
+  ],
+  [
+    /^Auto-released orphaned remote Colab VM '([^']+)' \(([^)]+)\) on account '([^']+)' via Colab API\.$/,
+    '已通过 Colab API 自动释放账号「$3」下的孤儿远端 VM「$1」（$2）。',
+  ],
+  [
+    /^Fresh Colab session '([^']+)' lost proxy handshake \(404\/401\); cleaning orphaned VM and retrying allocation once\.\.\.$/,
+    '新建 Colab 会话「$1」首次握手丢失（404/401），正在自动清理孤儿 VM 并重新分配一次...',
+  ],
+  [
     /^\[colab-llm\] Hardware detected:\s*(.+)$/,
     '[colab-llm] 远端硬件检测完成：$1',
   ],

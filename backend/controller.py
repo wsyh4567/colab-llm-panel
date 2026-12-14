@@ -3321,6 +3321,47 @@ class ColabServiceController:
         )
         return {"started": True, "phase": "starting", "instance_id": inst.id}
 
+    async def _cleanup_orphaned_endpoints(
+        self,
+        acc: ColabAccount,
+        *,
+        gpu_filter: str = "",
+        instance_id: str = "",
+    ) -> list[str]:
+        """Directly unassign orphaned remote Colab VMs (not mapped in local sessions.json)."""
+        try:
+            await self._refresh_single_account(acc)
+        except Exception:
+            pass
+        orphans = [
+            d for d in (acc.runtime.sessions_detail or [])
+            if d.get("orphaned") and str(d.get("endpoint") or "").strip()
+        ]
+        if gpu_filter:
+            gf = gpu_filter.strip().upper()
+            matched = [d for d in orphans if str(d.get("hardware") or "").strip().upper() == gf]
+            if matched:
+                orphans = matched
+        released: list[str] = []
+        for d in orphans:
+            ep = str(d.get("endpoint") or "").strip()
+            hw = str(d.get("hardware") or "").strip() or "CPU"
+            ok = await self._unassign_endpoint_http(acc, ep)
+            if ok:
+                released.append(f"{ep} ({hw})")
+                self.emit_log(
+                    f"Auto-released orphaned remote Colab VM '{ep}' ({hw}) on account '{acc.name}' via Colab API.",
+                    level="warn",
+                    instance_id=instance_id,
+                )
+        if released:
+            try:
+                await self._refresh_single_account(acc)
+                self._sync_aggregate_state()
+            except Exception:
+                pass
+        return released
+
     async def _deploy_worker(self, inst: ModelInstance, *, action: str, recreate_vm: bool) -> None:
         async with inst._op_lock:
             colab = self._colab_bin()
@@ -3360,8 +3401,33 @@ class ColabServiceController:
                     )
                     if rc != 0:
                         diag = await self._diagnose_allocation_failure(inst, acc, cfg.gpu, alloc_lines)
-                        suffix = f" ({diag})" if diag else ""
-                        raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc}){suffix}")
+                        orphans = [
+                            d for d in (acc.runtime.sessions_detail or [])
+                            if d.get("orphaned") and str(d.get("endpoint") or "").strip()
+                        ]
+                        if diag.startswith("HTTP 412:") and orphans:
+                            summary_str = self._format_sessions_summary(orphans)
+                            self.emit_log(
+                                f"Detected {len(orphans)} orphaned remote Colab VM(s) blocking allocation [{summary_str}]; auto-releasing and retrying once...",
+                                level="warn",
+                                instance_id=inst.id,
+                            )
+                            released = await self._cleanup_orphaned_endpoints(acc, instance_id=inst.id)
+                            if released:
+                                await asyncio.sleep(2.0)
+                                alloc_lines = []
+                                rc, _ = await self._run_streaming(
+                                    [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
+                                    capture_lines=alloc_lines,
+                                    instance_id=inst.id,
+                                    inst=inst,
+                                    account=acc,
+                                )
+                                if rc != 0:
+                                    diag = await self._diagnose_allocation_failure(inst, acc, cfg.gpu, alloc_lines)
+                        if rc != 0:
+                            suffix = f" ({diag})" if diag else ""
+                            raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc}){suffix}")
                     freshly_created = True
                     # Give Colab's fresh runtime proxy a brief moment to settle before hitting Jupyter exec
                     await asyncio.sleep(3.0)
@@ -3403,13 +3469,15 @@ class ColabServiceController:
                 rc, summary = await self._run_streaming(
                     cmd, capture_summary=True, capture_lines=exec_lines, instance_id=inst.id, inst=inst, account=acc
                 )
-                # If a freshly provisioned Colab session transiently lost its proxy (404/401), re-provision once
+                # If a freshly provisioned Colab session transiently lost its proxy (404/401), clean orphan & re-provision once
                 if rc != 0 and freshly_created and any("appears to be lost" in ln.lower() for ln in exec_lines):
                     self.emit_log(
-                        f"Fresh Colab session '{cfg.session}' lost proxy handshake (404/401); retrying allocation once...",
+                        f"Fresh Colab session '{cfg.session}' lost proxy handshake (404/401); cleaning orphaned VM and retrying allocation once...",
                         level="warn",
                         instance_id=inst.id,
                     )
+                    await self._cleanup_orphaned_endpoints(acc, gpu_filter=cfg.gpu, instance_id=inst.id)
+                    await asyncio.sleep(2.0)
                     rc_new, _ = await self._run_streaming(
                         [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
                         instance_id=inst.id,
@@ -3636,6 +3704,18 @@ class ColabServiceController:
             rem_details = list(acc.runtime.sessions_detail or [])
             rem_cnt = max(int(acc.runtime.active_assignments or 0), len(rem_details))
 
+            # If local session entry was missing (e.g. after colab-cli auto-cleaned a lost session),
+            # automatically unassign matching orphaned remote VM(s) on this account so billing truly stops!
+            if not_found and any(d.get("orphaned") for d in rem_details):
+                released = await self._cleanup_orphaned_endpoints(
+                    acc, gpu_filter=inst.config.gpu, instance_id=inst.id
+                )
+                if released:
+                    rem_details = list(acc.runtime.sessions_detail or [])
+                    rem_cnt = max(int(acc.runtime.active_assignments or 0), len(rem_details))
+                    not_found = False
+                    stop_rc = 0
+
             if not_found:
                 if rem_cnt > 0:
                     summary = self._format_sessions_summary(rem_details) or f"{rem_cnt} active assignment(s)"
@@ -3693,7 +3773,7 @@ class ColabServiceController:
                 if (not matched_name or matched_name == "?") and i_name and i_name != "?":
                     matched_name = i_name
                 break
-        if not matched_ep and matched_name.startswith("m-s-"):
+        if not matched_ep and matched_name.startswith(("m-s-", "gpu-", "tpu-", "cpu-")):
             matched_ep = matched_name
 
         # Disconnect any local model instance bound to this named session
