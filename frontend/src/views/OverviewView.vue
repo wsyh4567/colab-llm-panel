@@ -180,6 +180,7 @@ const effectiveSnippetModel = computed(
 )
 
 const effectiveSnippetKey = computed(() => snippetApiKey.value || enabledKeys.value[0]?.key || '')
+const gatewayOrigin = computed(() => apiBaseUrl.value.replace(/\/v1\/?$/, ''))
 
 const curlSnippet = computed(() => {
   const keyHeader = effectiveSnippetKey.value
@@ -209,6 +210,30 @@ resp = client.chat.completions.create(
 )
 for chunk in resp:
     print(chunk.choices[0].delta.content or "", end="", flush=True)`
+})
+
+const anthropicSnippet = computed(() => {
+  const key = effectiveSnippetKey.value || 'not-needed'
+  return `# Claude Code / Anthropic SDK
+export ANTHROPIC_BASE_URL="${gatewayOrigin.value}"
+export ANTHROPIC_API_KEY="${key}"
+
+from anthropic import Anthropic
+client = Anthropic(base_url="${gatewayOrigin.value}", api_key="${key}")
+msg = client.messages.create(
+    model="${effectiveSnippetModel.value}",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(msg.content[0].text)`
+})
+
+const geminiSnippet = computed(() => {
+  const key = effectiveSnippetKey.value || 'not-needed'
+  return `# Google Gemini v1beta REST
+curl "${gatewayOrigin.value}/v1beta/models/${effectiveSnippetModel.value}:generateContent?key=${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}'`
 })
 
 function openSnippets() {
@@ -640,19 +665,35 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
         </n-grid>
 
         <n-tabs type="line" animated>
+          <n-tab-pane name="python" tab="OpenAI SDK">
+            <n-space vertical>
+              <pre class="snippet-pre mono">{{ pythonSnippet }}</pre>
+              <n-button size="small" secondary @click="copyText(pythonSnippet, 'OpenAI Python')">
+                {{ t('common.copy') }} OpenAI
+              </n-button>
+            </n-space>
+          </n-tab-pane>
+          <n-tab-pane name="anthropic" tab="Anthropic / Claude Code">
+            <n-space vertical>
+              <pre class="snippet-pre mono">{{ anthropicSnippet }}</pre>
+              <n-button size="small" secondary @click="copyText(anthropicSnippet, 'Anthropic')">
+                {{ t('common.copy') }} Anthropic
+              </n-button>
+            </n-space>
+          </n-tab-pane>
+          <n-tab-pane name="gemini" tab="Google Gemini">
+            <n-space vertical>
+              <pre class="snippet-pre mono">{{ geminiSnippet }}</pre>
+              <n-button size="small" secondary @click="copyText(geminiSnippet, 'Gemini')">
+                {{ t('common.copy') }} Gemini
+              </n-button>
+            </n-space>
+          </n-tab-pane>
           <n-tab-pane name="curl" tab="cURL">
             <n-space vertical>
               <pre class="snippet-pre mono">{{ curlSnippet }}</pre>
               <n-button size="small" secondary @click="copyText(curlSnippet, 'cURL')">
                 {{ t('common.copy') }} cURL
-              </n-button>
-            </n-space>
-          </n-tab-pane>
-          <n-tab-pane name="python" tab="Python OpenAI SDK">
-            <n-space vertical>
-              <pre class="snippet-pre mono">{{ pythonSnippet }}</pre>
-              <n-button size="small" secondary @click="copyText(pythonSnippet, 'Python SDK')">
-                {{ t('common.copy') }} Python
               </n-button>
             </n-space>
           </n-tab-pane>

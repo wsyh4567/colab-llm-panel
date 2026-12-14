@@ -65,8 +65,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🔐 双端口隔离与 API Key 鉴权</h3>
-      <p>单容器内运行两套物理隔离的 FastAPI 服务：<code>:18091</code> 仅提供管理台，<code>:18092</code> 仅暴露标准 <code>/v1/*</code> OpenAI 接口（兼容 <code>/v1/chat/completions</code> 与 <code>/v1/responses</code> / Codex）。支持多 API Key 增删改、模型范围授权与调用统计。</p>
+      <h3>🔐 双端口隔离与御三家全协议网关</h3>
+      <p>单容器内运行两套物理隔离的 FastAPI 服务：<code>:18091</code> 仅提供管理台，<code>:18092</code> 统一暴露 <strong>OpenAI</strong>（<code>/v1/chat/completions</code>、<code>/v1/responses</code>）、<strong>Anthropic Claude</strong>（<code>/v1/messages</code>，原生兼容 Claude Code）与 <strong>Google Gemini</strong>（<code>/v1beta/models/*:generateContent</code> / <code>:streamGenerateContent</code>）三大协议，支持多 API Key 统一鉴权与模型范围控制。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🖥️ 开箱即用独立桌面版（免 Docker / 免 WSL）</h3>
@@ -149,10 +149,16 @@ docker compose up -d --build
 
 ---
 
-## 🔌 OpenAI / Codex 接入示例
+## 🔌 御三家协议接入示例（OpenAI / Anthropic Claude / Google Gemini）
+
+| 协议家族 | 接口路径 | 鉴权方式 | 典型客户端 |
+| :--- | :--- | :--- | :--- |
+| **OpenAI** | `/v1/chat/completions`, `/v1/responses`, `/v1/models` | `Authorization: Bearer <key>` | OpenAI SDK、Codex CLI、Cursor、Cherry Studio |
+| **Anthropic Claude** | `/v1/messages`, `/v1/messages/count_tokens` | `x-api-key: <key>` 或 `Bearer` | **Claude Code**、Anthropic SDK、Cline、Roo Code |
+| **Google Gemini** | `/v1beta/models/{model}:generateContent`, `:streamGenerateContent` | `?key=<key>` 或 `x-goog-api-key` | **Google GenAI SDK**、Gemini CLI、Cherry Studio |
 
 <details open>
-<summary><b>Python OpenAI SDK</b></summary>
+<summary><b>OpenAI Python SDK</b></summary>
 
 ```python
 from openai import OpenAI
@@ -174,17 +180,55 @@ for chunk in resp:
 </details>
 
 <details>
-<summary><b>cURL 快速验证</b></summary>
+<summary><b>Anthropic Claude SDK &amp; Claude Code</b></summary>
 
 ```bash
-curl http://127.0.0.1:18092/v1/chat/completions \
+# Claude Code 直连（支持流式输出、思考块与工具调用）
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18092"
+export ANTHROPIC_API_KEY="sk-colab-your-key"
+export ANTHROPIC_MODEL="qwen4-35b-a3b-uncensored-heretic-v2"
+claude
+```
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="http://127.0.0.1:18092",
+    api_key="sk-colab-your-key",
+)
+msg = client.messages.create(
+    model="qwen4-35b-a3b-uncensored-heretic-v2",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello from Claude SDK!"}],
+)
+print(msg.content[0].text)
+```
+
+</details>
+
+<details>
+<summary><b>Google Gemini REST &amp; Google GenAI SDK</b></summary>
+
+```bash
+curl "http://127.0.0.1:18092/v1beta/models/qwen4-35b-a3b-uncensored-heretic-v2:generateContent?key=sk-colab-your-key" \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer sk-colab-your-key" \
-  -d '{
-    "model": "qwen4-35b-a3b-uncensored-heretic-v2",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "max_tokens": 1024
-  }'
+  -d '{"contents": [{"role": "user", "parts": [{"text": "Hello Gemini!"}]}]}'
+```
+
+```python
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key="sk-colab-your-key",
+    http_options=types.HttpOptions(base_url="http://127.0.0.1:18092"),
+)
+resp = client.models.generate_content(
+    model="qwen4-35b-a3b-uncensored-heretic-v2",
+    contents="Hello from Google GenAI SDK!",
+)
+print(resp.text)
 ```
 
 </details>

@@ -65,8 +65,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🔐 Dual-Port Isolation &amp; Scoped API Keys</h3>
-      <p>Runs two strictly isolated FastAPI apps in one container: <code>:18091</code> for the Admin Console and <code>:18092</code> strictly for OpenAI-compatible <code>/v1/*</code> endpoints (including <code>/v1/responses</code> for Codex), backed by full API key CRUD &amp; model scoping.</p>
+      <h3>🔐 Dual-Port Isolation &amp; Big Three Protocols</h3>
+      <p>Runs two strictly isolated FastAPI apps: <code>:18091</code> for the Admin Console and <code>:18092</code> natively speaking <strong>OpenAI</strong> (<code>/v1/chat/completions</code>, <code>/v1/responses</code>), <strong>Anthropic Claude</strong> (<code>/v1/messages</code> for Claude Code &amp; Anthropic SDK), and <strong>Google Gemini</strong> (<code>/v1beta/models/*:generateContent</code> / <code>:streamGenerateContent</code>), all with unified API Key auth &amp; telemetry.</p>
     </td>
     <td width="50%" valign="top">
       <h3>🖥️ Standalone Desktop App (No Docker / No WSL)</h3>
@@ -126,23 +126,25 @@ Download standalone installers from **[GitHub Releases](https://github.com/wsyh4
 
 ---
 
-## 🔌 OpenAI / Codex Integration
+## 🔌 Big Three Protocol Integration (OpenAI / Anthropic Claude / Google Gemini)
+
+- **OpenAI**: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` (`Authorization: Bearer <key>`)
+- **Anthropic Claude**: `POST /v1/messages`, `POST /v1/messages/count_tokens` (`x-api-key: <key>`, works with **Claude Code**)
+- **Google Gemini**: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` (`?key=<key>` or `x-goog-api-key`)
 
 ```python
+# OpenAI SDK
 from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:18092/v1", api_key="sk-colab-your-key")
 
-client = OpenAI(
-    base_url="http://127.0.0.1:18092/v1",
-    api_key="sk-colab-your-key",
-)
+# Anthropic SDK / Claude Code (ANTHROPIC_BASE_URL=http://127.0.0.1:18092)
+from anthropic import Anthropic
+claude = Anthropic(base_url="http://127.0.0.1:18092", api_key="sk-colab-your-key")
 
-resp = client.chat.completions.create(
-    model="qwen4-35b-a3b-uncensored-heretic-v2",
-    messages=[{"role": "user", "content": "Explain MoE architecture in 3 sentences."}],
-    stream=True,
-)
-for chunk in resp:
-    print(chunk.choices[0].delta.content or "", end="", flush=True)
+# Google GenAI SDK
+from google import genai
+from google.genai import types
+gemini = genai.Client(api_key="sk-colab-your-key", http_options=types.HttpOptions(base_url="http://127.0.0.1:18092"))
 ```
 
 ---

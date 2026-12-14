@@ -54,9 +54,11 @@ const keySelectOptions = computed(() =>
 
 const activeSnippetKey = computed(() => snippetKeyVal.value || enabledKeys.value[0]?.key || 'sk-colab-...')
 const activeSnippetModel = computed(() => snippetModelVal.value || instances.value[0]?.model_alias || 'local-model')
+const gatewayOrigin = computed(() => apiBaseUrl.value.replace(/\/v1\/?$/, ''))
 
 const curlCode = computed(
-  () => `curl ${apiBaseUrl.value}/chat/completions \\
+  () => `# OpenAI Chat Completions
+curl ${apiBaseUrl.value}/chat/completions \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${activeSnippetKey.value}" \\
   -d '{
@@ -76,8 +78,66 @@ client = OpenAI(
 resp = client.chat.completions.create(
     model="${activeSnippetModel.value}",
     messages=[{"role": "user", "content": "Hello!"}],
+    stream=True,
 )
-print(resp.choices[0].message.content)`
+for chunk in resp:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)`
+)
+
+const anthropicCode = computed(
+  () => `# Claude Code 环境变量接入：
+export ANTHROPIC_BASE_URL="${gatewayOrigin.value}"
+export ANTHROPIC_API_KEY="${activeSnippetKey.value}"
+export ANTHROPIC_MODEL="${activeSnippetModel.value}"
+
+# Anthropic Python SDK：
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="${gatewayOrigin.value}",
+    api_key="${activeSnippetKey.value}",
+)
+msg = client.messages.create(
+    model="${activeSnippetModel.value}",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(msg.content[0].text)`
+)
+
+const geminiCode = computed(
+  () => `# Google Gemini REST (v1beta) cURL：
+curl "${gatewayOrigin.value}/v1beta/models/${activeSnippetModel.value}:generateContent?key=${activeSnippetKey.value}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": "Hello!"}]}]
+  }'
+
+# Google GenAI Python SDK (pip install google-genai)：
+from google import genai
+from google.genai import types
+
+client = genai.Client(
+    api_key="${activeSnippetKey.value}",
+    http_options=types.HttpOptions(base_url="${gatewayOrigin.value}"),
+)
+resp = client.models.generate_content(
+    model="${activeSnippetModel.value}",
+    contents="Hello!",
+)
+print(resp.text)`
+)
+
+const codexCode = computed(
+  () => `# ~/.codex/config.toml
+model_provider = "colab"
+model = "${activeSnippetModel.value}"
+
+[model_providers.colab]
+name = "Colab LLM Gateway"
+base_url = "${apiBaseUrl.value}"
+wire_api = "responses"
+env_key = "COLAB_API_KEY"`
 )
 
 function maskKey(val: string): string {
@@ -337,12 +397,25 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
             <div class="auth-desc">
               {{ requireApiKey ? t('keys.authOnDesc') : t('keys.authOffDesc') }}
             </div>
-            <div class="endpoint-strip mono">
-              <span>Base URL: {{ apiBaseUrl }}</span>
-              <n-button size="tiny" quaternary @click="copyText(apiBaseUrl, 'Base URL')">
-                <template #icon><n-icon><CopyOutline /></n-icon></template>
-                {{ t('common.copy') }}
-              </n-button>
+            <div class="endpoint-row">
+              <div class="endpoint-strip mono">
+                <span>OpenAI: {{ apiBaseUrl }}</span>
+                <n-button size="tiny" quaternary @click="copyText(apiBaseUrl, 'OpenAI Base URL')">
+                  <template #icon><n-icon><CopyOutline /></n-icon></template>
+                </n-button>
+              </div>
+              <div class="endpoint-strip mono">
+                <span>Anthropic: {{ gatewayOrigin }}</span>
+                <n-button size="tiny" quaternary @click="copyText(gatewayOrigin, 'Anthropic Base URL')">
+                  <template #icon><n-icon><CopyOutline /></n-icon></template>
+                </n-button>
+              </div>
+              <div class="endpoint-strip mono">
+                <span>Gemini: {{ gatewayOrigin }}/v1beta</span>
+                <n-button size="tiny" quaternary @click="copyText(`${gatewayOrigin}/v1beta`, 'Gemini Base URL')">
+                  <template #icon><n-icon><CopyOutline /></n-icon></template>
+                </n-button>
+              </div>
             </div>
           </div>
           <n-switch :value="requireApiKey" :loading="saving" @update:value="handleToggleAuth" />
@@ -414,7 +487,11 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
         <div>
           <div class="v-surface-title">{{ t('keys.snippetTitle') }}</div>
           <div class="v-surface-sub">
-            {{ locale === 'zh' ? '选择密钥与模型自动生成可直接运行的 OpenAI 兼容调用代码' : 'Generate ready-to-run OpenAI-compatible client snippets' }}
+            {{
+              locale === 'zh'
+                ? '同一网关端口原生支持 OpenAI / Anthropic Claude / Google Gemini 三大协议与统一鉴权'
+                : 'One gateway port supporting OpenAI, Anthropic Claude & Google Gemini protocols with unified API keys'
+            }}
           </div>
         </div>
       </div>
@@ -431,16 +508,34 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
           </n-grid>
 
           <n-tabs type="line" animated>
+            <n-tab-pane name="python" tab="OpenAI SDK">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ pythonCode }}</pre>
+                <n-button size="small" secondary @click="copyText(pythonCode, 'OpenAI Python')">{{ t('common.copy') }} OpenAI</n-button>
+              </n-space>
+            </n-tab-pane>
+            <n-tab-pane name="anthropic" tab="Anthropic / Claude Code">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ anthropicCode }}</pre>
+                <n-button size="small" secondary @click="copyText(anthropicCode, 'Anthropic')">{{ t('common.copy') }} Anthropic</n-button>
+              </n-space>
+            </n-tab-pane>
+            <n-tab-pane name="gemini" tab="Google Gemini">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ geminiCode }}</pre>
+                <n-button size="small" secondary @click="copyText(geminiCode, 'Gemini')">{{ t('common.copy') }} Gemini</n-button>
+              </n-space>
+            </n-tab-pane>
+            <n-tab-pane name="codex" tab="Codex CLI">
+              <n-space vertical>
+                <pre class="snippet-pre mono">{{ codexCode }}</pre>
+                <n-button size="small" secondary @click="copyText(codexCode, 'Codex config')">{{ t('common.copy') }} Codex</n-button>
+              </n-space>
+            </n-tab-pane>
             <n-tab-pane name="curl" tab="cURL">
               <n-space vertical>
                 <pre class="snippet-pre mono">{{ curlCode }}</pre>
                 <n-button size="small" secondary @click="copyText(curlCode, 'cURL')">{{ t('common.copy') }} cURL</n-button>
-              </n-space>
-            </n-tab-pane>
-            <n-tab-pane name="python" tab="Python OpenAI SDK">
-              <n-space vertical>
-                <pre class="snippet-pre mono">{{ pythonCode }}</pre>
-                <n-button size="small" secondary @click="copyText(pythonCode, 'Python')">{{ t('common.copy') }} Python</n-button>
               </n-space>
             </n-tab-pane>
           </n-tabs>
@@ -551,16 +646,22 @@ const columns = computed<DataTableColumns<ApiKeyRecord>>(() => [
   line-height: 1.5;
 }
 
-.endpoint-strip {
+.endpoint-row {
   margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.endpoint-strip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 4px 2px 9px;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
   border-radius: 6px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
