@@ -481,6 +481,7 @@ class ModelInstance:
     _op_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     _active_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
     _deploy_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
+    _stop_task: asyncio.Task[dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     _tunnel_proc: asyncio.subprocess.Process | None = field(default=None, repr=False, compare=False)
     _tunnel_task: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
     _manual_stopped_window_key: str = field(default="", repr=False, compare=False)
@@ -533,7 +534,7 @@ class AccountRuntime:
     cu_rate: float | None = None
     active_assignments: int = 0
     sessions: list[str] = field(default_factory=list)
-    sessions_detail: list[dict[str, str]] = field(default_factory=list)
+    sessions_detail: list[dict[str, Any]] = field(default_factory=list)
     gpu_availability: dict[str, dict[str, Any]] = field(default_factory=dict)
     gpu_checked_at: str = ""
     last_error: str = ""
@@ -584,7 +585,7 @@ class RuntimeState:
     cu_rate: float | None = None
     active_assignments: int = 0
     sessions: list[str] = field(default_factory=list)
-    sessions_detail: list[dict[str, str]] = field(default_factory=list)
+    sessions_detail: list[dict[str, Any]] = field(default_factory=list)
     active_gpu: str = ""
     gpu_availability: dict[str, dict[str, Any]] = field(default_factory=dict)
     gpu_checked_at: str = ""
@@ -2101,6 +2102,90 @@ class ColabServiceController:
         cleaned = text[len(_COLAB_XSSI_PREFIX):] if text.startswith(_COLAB_XSSI_PREFIX) else text
         return json.loads(cleaned) if cleaned.strip() else {}
 
+    def _prune_local_session_entry(
+        self, acc: ColabAccount, *, endpoint: str = "", name: str = ""
+    ) -> None:
+        """Remove a stopped session entry from ~/.config/colab-cli/sessions.json if present."""
+        sess_file = self._account_home(acc) / ".config" / "colab-cli" / "sessions.json"
+        if not sess_file.exists():
+            return
+        try:
+            raw = json.loads(sess_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            wrapped = isinstance(raw.get("sessions"), dict)
+            entries = raw["sessions"] if wrapped else raw
+            changed = False
+            for k in list(entries.keys()):
+                v = entries.get(k)
+                v_ep = str(v.get("endpoint") or "").strip() if isinstance(v, dict) else ""
+                if (name and k == name) or (endpoint and v_ep == endpoint):
+                    entries.pop(k, None)
+                    changed = True
+            if changed:
+                sess_file.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+                try:
+                    os.chmod(sess_file, 0o600)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    async def _unassign_endpoint_http(self, acc: ColabAccount, endpoint: str) -> bool:
+        """Directly terminate a Google Colab assignment by endpoint via /tun/m/unassign/{endpoint}."""
+        ep = (endpoint or "").strip()
+        if not ep:
+            return False
+        access_token, _ = await self._get_valid_access_token(acc)
+        if not access_token:
+            return False
+
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "X-Colab-Client-Agent": "colab-cli",
+        }
+        url = f"{_COLAB_DOMAIN}{_COLAB_TUN_ENDPOINT}/unassign/{ep}"
+        client = self.outbound_http_client()
+        try:
+            get_resp = await client.get(url, params={"authuser": "0"}, headers=headers, timeout=15.0)
+            if get_resp.status_code == 404:
+                self._prune_local_session_entry(acc, endpoint=ep)
+                return True
+            if get_resp.status_code != 200:
+                return False
+            token_data = self._parse_colab_json(get_resp.text)
+            xsrf_token = str(token_data.get("token") or "").strip() if isinstance(token_data, dict) else ""
+            if not xsrf_token:
+                return False
+            post_headers = {**headers, "X-Goog-Colab-Token": xsrf_token}
+            post_resp = await client.post(
+                url,
+                params={"authuser": "0"},
+                headers=post_headers,
+                json={},
+                timeout=15.0,
+            )
+            if post_resp.status_code in (200, 204, 404):
+                self._prune_local_session_entry(acc, endpoint=ep)
+                return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _format_sessions_summary(details: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for d in details:
+            hw = str(d.get("hardware") or "").strip() or "CPU"
+            ep = str(d.get("endpoint") or "").strip()
+            name = str(d.get("name") or "").strip() or ep or "?"
+            if d.get("orphaned"):
+                parts.append(f"[orphan/web] {ep or name} ({hw})")
+            else:
+                parts.append(f"{name} ({hw})")
+        return ", ".join(parts)
+
     def _endpoint_to_session_name_map(self, acc: ColabAccount) -> dict[str, str]:
         mapping: dict[str, str] = {}
         sess_file = self._account_home(acc) / ".config" / "colab-cli" / "sessions.json"
@@ -2238,7 +2323,7 @@ class ColabServiceController:
             acc.email = detected_email
             self._save_state()
 
-        details: list[dict[str, str]] = []
+        details: list[dict[str, Any]] = []
         if assign_resp.status_code == 200:
             assign_raw = self._parse_colab_json(assign_resp.text)
             raw_list = assign_raw.get("assignments") if isinstance(assign_raw, dict) else []
@@ -2252,20 +2337,25 @@ class ColabServiceController:
                 hw = str(item.get("accelerator") or "").strip()
                 if hw.upper() == "NONE":
                     hw = ""
+                mapped_name = ep_map.get(ep, "")
                 details.append({
                     "account_id": acc.id,
                     "account_name": acc.name,
-                    "name": ep_map.get(ep, ep or "?"),
+                    "name": mapped_name or ep or "?",
                     "endpoint": ep,
                     "hardware": hw,
                     "shape": shape_labels.get(item.get("machineShape"), str(item.get("machineShape") or "")),
                     "variant": var_labels.get(item.get("variant"), str(item.get("variant") or "")),
+                    "orphaned": not bool(mapped_name),
                 })
+            acc.runtime.active_assignments = max(acc.runtime.active_assignments, len(details))
         elif acc.runtime.active_assignments > 0:
             details = await self._list_sessions_detail(acc)
 
         acc.runtime.sessions_detail = details
-        acc.runtime.sessions = [d["name"] for d in details if d["name"] != "?"]
+        acc.runtime.sessions = [
+            str(d["name"]) for d in details if d.get("name") not in ("", "?") and not d.get("orphaned")
+        ]
 
         by_session = {d["name"]: d for d in details}
         for inst in self.instances.values():
@@ -2342,7 +2432,10 @@ class ColabServiceController:
             acc.runtime.last_error = ""
             details = await self._list_sessions_detail(acc)
             acc.runtime.sessions_detail = details
-            acc.runtime.sessions = [d["name"] for d in details if d["name"] != "?"]
+            acc.runtime.sessions = [
+                str(d["name"]) for d in details if d.get("name") not in ("", "?") and not d.get("orphaned")
+            ]
+            acc.runtime.active_assignments = max(acc.runtime.active_assignments, len(details))
 
             by_session = {d["name"]: d for d in details}
             for inst in self.instances.values():
@@ -2358,7 +2451,7 @@ class ColabServiceController:
 
         acc.runtime.updated_at = self._now_iso()
 
-    async def _list_sessions_detail(self, account: ColabAccount | None = None) -> list[dict[str, str]]:
+    async def _list_sessions_detail(self, account: ColabAccount | None = None) -> list[dict[str, Any]]:
         acc = account or self.get_account()
         colab = self._colab_bin()
         proc = await asyncio.create_subprocess_exec(
@@ -2370,7 +2463,7 @@ class ColabServiceController:
         )
         out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
         text = out_bytes.decode("utf-8", errors="replace")
-        items: list[dict[str, str]] = []
+        items: list[dict[str, Any]] = []
         for line in text.splitlines():
             clean = line.strip()
             if (
@@ -2389,14 +2482,16 @@ class ColabServiceController:
                 hw_m = re.search(r"Hardware:\s*([^|]+)", rest)
                 shape_m = re.search(r"Shape:\s*([^|]+)", rest)
                 var_m = re.search(r"Variant:\s*([^|]+)", rest)
+                is_orphaned = sess_name == "?"
                 items.append({
                     "account_id": acc.id,
                     "account_name": acc.name,
-                    "name": sess_name,
+                    "name": endpoint if (is_orphaned and endpoint) else sess_name,
                     "endpoint": endpoint,
                     "hardware": hw_m.group(1).strip() if hw_m else "",
                     "shape": shape_m.group(1).strip() if shape_m else "",
                     "variant": var_m.group(1).strip() if var_m else "",
+                    "orphaned": is_orphaned,
                 })
                 continue
             parts = [p.strip() for p in re.split(r"[│|\t]+|\s{2,}", clean) if p.strip()]
@@ -2409,12 +2504,15 @@ class ColabServiceController:
                     "hardware": "",
                     "shape": "",
                     "variant": "",
+                    "orphaned": False,
                 })
         return items
 
     async def _list_sessions(self, account: ColabAccount | None = None) -> list[str]:
         details = await self._list_sessions_detail(account)
-        return [d["name"] for d in details if d["name"] != "?"]
+        return [
+            str(d["name"]) for d in details if d.get("name") not in ("", "?") and not d.get("orphaned")
+        ]
 
     async def check_gpu_availability(
         self, account_id: str | None = None, *, quiet: bool = False
@@ -2683,6 +2781,7 @@ class ColabServiceController:
         start_offset: int,
         stop_event: asyncio.Event,
         instance_id: str = "",
+        capture_lines: list[str] | None = None,
     ) -> None:
         """Tail colab-cli's internal file log so retries, 503s, and timeouts appear live in the UI."""
         offset = start_offset
@@ -2716,6 +2815,8 @@ class ColabServiceController:
                 parsed = _parse_colab_log_line(raw)
                 if parsed is not None:
                     level, msg = parsed
+                    if capture_lines is not None:
+                        capture_lines.append(msg)
                     self.emit_log(msg, level=level, instance_id=instance_id)
 
         while not stop_event.is_set():
@@ -2729,6 +2830,8 @@ class ColabServiceController:
             parsed = _parse_colab_log_line(partial)
             if parsed is not None:
                 level, msg = parsed
+                if capture_lines is not None:
+                    capture_lines.append(msg)
                 self.emit_log(msg, level=level, instance_id=instance_id)
 
     async def _run_streaming(
@@ -2736,7 +2839,9 @@ class ColabServiceController:
         cmd: list[str],
         *,
         capture_summary: bool = False,
+        capture_lines: list[str] | None = None,
         tail_colab_log: bool | None = None,
+        track_proc: bool = True,
         instance_id: str = "",
         inst: ModelInstance | None = None,
         account: ColabAccount | None = None,
@@ -2755,7 +2860,13 @@ class ColabServiceController:
             except OSError:
                 start_offset = 0
             tail_task = asyncio.create_task(
-                self._tail_colab_log(log_path, start_offset, stop_tail, instance_id=instance_id)
+                self._tail_colab_log(
+                    log_path,
+                    start_offset,
+                    stop_tail,
+                    instance_id=instance_id,
+                    capture_lines=capture_lines,
+                )
             )
 
         proc = await asyncio.create_subprocess_exec(
@@ -2764,7 +2875,7 @@ class ColabServiceController:
             stderr=asyncio.subprocess.STDOUT,
             env=self._account_env(acc),
         )
-        if inst is not None:
+        if inst is not None and track_proc:
             inst._active_proc = proc
         summary: dict[str, Any] = {}
         try:
@@ -2773,6 +2884,8 @@ class ColabServiceController:
                 line = _ANSI_ESCAPE_RE.sub("", raw_line.decode("utf-8", errors="replace")).rstrip("\r\n")
                 if not line:
                     continue
+                if capture_lines is not None:
+                    capture_lines.append(line)
                 self.emit_log(line, level=_classify_stream_level(line), instance_id=instance_id)
                 if capture_summary and "DEPLOY_SUMMARY=" in line:
                     try:
@@ -2791,7 +2904,7 @@ class ColabServiceController:
                     await proc.wait()
             raise
         finally:
-            if inst is not None and inst._active_proc is proc:
+            if inst is not None and track_proc and inst._active_proc is proc:
                 inst._active_proc = None
             if tail_task is not None:
                 stop_tail.set()
@@ -2802,11 +2915,11 @@ class ColabServiceController:
 
     async def _cancel_active_deploy(self, inst: ModelInstance) -> None:
         """Interrupt an in-progress deploy/start for an instance before stopping."""
-        proc = inst._active_proc
-        if proc and proc.returncode is None:
-            proc.terminate()
         task = inst._deploy_task
         if task and not task.done():
+            proc = inst._active_proc
+            if proc and proc.returncode is None:
+                proc.terminate()
             self.emit_log(
                 f"Cancelling in-progress deployment task for '{inst.name}'...",
                 level="warn",
@@ -2817,6 +2930,58 @@ class ColabServiceController:
                 await asyncio.wait_for(task, timeout=5.0)
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
+
+    async def _diagnose_allocation_failure(
+        self,
+        inst: ModelInstance,
+        acc: ColabAccount,
+        gpu: str,
+        output_lines: list[str],
+    ) -> str:
+        """Query live Google Colab account/assignments right after `colab new` fails to pinpoint HTTP 412 cause."""
+        joined = "\n".join(output_lines).lower()
+        is_412 = any(
+            tok in joined
+            for tok in ("412", "precondition failed", "allocation refused", "toomanyassignmentserror")
+        )
+        try:
+            await self._refresh_single_account(acc)
+            self._sync_aggregate_state()
+        except Exception:
+            return ""
+
+        if not is_412:
+            return ""
+
+        details = list(acc.runtime.sessions_detail or [])
+        active_cnt = max(int(acc.runtime.active_assignments or 0), len(details))
+        bal = acc.runtime.cu_balance
+        bal_str = f"{bal:.2f}" if bal is not None else "--"
+        rate_str = f"{acc.runtime.cu_rate:.2f}" if acc.runtime.cu_rate is not None else "--"
+
+        if active_cnt > 0:
+            summary = self._format_sessions_summary(details) or f"{active_cnt} active assignment(s)"
+            self.emit_log(
+                f"HTTP 412 diagnosis (account={acc.name}): found {active_cnt} active remote session(s) on Google Colab [{summary}] (balance={bal_str} CU, rate={rate_str} CU/hr). Single-instance stop only stops '{inst.config.session}'; release orphaned/other sessions in Accounts or run Stop All.",
+                level="warn",
+                instance_id=inst.id,
+            )
+            return f"HTTP 412: {active_cnt} active remote session(s) on account"
+
+        if bal is not None and bal <= 0.01 and gpu.upper() != "T4":
+            self.emit_log(
+                f"HTTP 412 diagnosis (account={acc.name}): Compute Units balance is {bal:.2f} CU, insufficient for {gpu}. Top up CU, switch to T4, or bind another Colab account.",
+                level="warn",
+                instance_id=inst.id,
+            )
+            return f"HTTP 412: insufficient CU ({bal:.2f} CU)"
+
+        self.emit_log(
+            f"HTTP 412 diagnosis (account={acc.name}): 0 active remote sessions on Google Colab (balance={bal_str} CU). This is NOT a concurrent session limit — Google Colab temporarily refused {gpu} allocation (GPU pool capacity, dynamic usage limit, or cooldown). Wait and retry, switch GPU, or try another Colab account.",
+            level="warn",
+            instance_id=inst.id,
+        )
+        return f"HTTP 412: Google Colab {gpu} capacity/usage limit (0 active sessions)"
 
     def _remote_env_args(self, cfg: DeployConfig, action: str, model_alias: str = "") -> list[str]:
         args = [
@@ -2887,19 +3052,27 @@ class ColabServiceController:
                     )
                     sessions = await self._list_sessions(acc)
 
+                freshly_created = False
                 if cfg.session not in sessions:
                     self.emit_log(
                         f"Provisioning Colab GPU runtime for '{inst.name}' (account={acc.name}): session={cfg.session}, gpu={cfg.gpu}...",
                         instance_id=inst.id,
                     )
+                    alloc_lines: list[str] = []
                     rc, _ = await self._run_streaming(
                         [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
+                        capture_lines=alloc_lines,
                         instance_id=inst.id,
                         inst=inst,
                         account=acc,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc})")
+                        diag = await self._diagnose_allocation_failure(inst, acc, cfg.gpu, alloc_lines)
+                        suffix = f" ({diag})" if diag else ""
+                        raise RuntimeError(f"colab new --gpu {cfg.gpu} failed (exit {rc}){suffix}")
+                    freshly_created = True
+                    # Give Colab's fresh runtime proxy a brief moment to settle before hitting Jupyter exec
+                    await asyncio.sleep(3.0)
                 else:
                     self.emit_log(
                         f"Reusing active Colab session '{cfg.session}' for '{inst.name}' (account={acc.name})",
@@ -2924,22 +3097,40 @@ class ColabServiceController:
                 # Never run `colab ssh --force` concurrently with `colab exec` on the same Jupyter kernel
                 await self._stop_tunnel(inst)
 
-                if action == "deploy":
-                    await self._maybe_upload_cached_llama(inst, acc)
+                # NOTE: We no longer upload 60MB+ prebuilt binaries via `colab upload` (which sends an
+                # 80MB+ base64 JSON PUT through Colab's Jupyter Contents proxy and frequently triggers
+                # 404/401 runtime loss). Instead, remote/deploy_model.py pulls official llama.cpp CUDA
+                # prebuilt releases directly on Colab's 10Gbps network in ~3 seconds!
 
                 cmd = [
                     colab, "exec", "-s", cfg.session, "--timeout", "0",
                     *self._remote_env_args(cfg, action, model_alias=inst.model_alias),
                     "-f", str(REMOTE_SCRIPT),
                 ]
+                exec_lines: list[str] = []
                 rc, summary = await self._run_streaming(
-                    cmd, capture_summary=True, instance_id=inst.id, inst=inst, account=acc
+                    cmd, capture_summary=True, capture_lines=exec_lines, instance_id=inst.id, inst=inst, account=acc
                 )
+                # If a freshly provisioned Colab session transiently lost its proxy (404/401), re-provision once
+                if rc != 0 and freshly_created and any("appears to be lost" in ln.lower() for ln in exec_lines):
+                    self.emit_log(
+                        f"Fresh Colab session '{cfg.session}' lost proxy handshake (404/401); retrying allocation once...",
+                        level="warn",
+                        instance_id=inst.id,
+                    )
+                    rc_new, _ = await self._run_streaming(
+                        [colab, "new", "-s", cfg.session, "--gpu", cfg.gpu],
+                        instance_id=inst.id,
+                        inst=inst,
+                        account=acc,
+                    )
+                    if rc_new == 0:
+                        await asyncio.sleep(3.0)
+                        rc, summary = await self._run_streaming(
+                            cmd, capture_summary=True, instance_id=inst.id, inst=inst, account=acc
+                        )
                 if rc != 0:
                     raise RuntimeError(f"Remote {action} script failed with exit code {rc}")
-
-                if action == "deploy":
-                    await self._maybe_cache_compiled_llama(inst, acc)
 
                 if summary:
                     inst.runtime.deploy_summary = summary
@@ -3094,6 +3285,17 @@ class ColabServiceController:
 
     async def stop_service(self, instance_id: str | None = None, *, manual: bool = True) -> dict[str, Any]:
         inst = self.get_instance(instance_id)
+        if inst._stop_task and not inst._stop_task.done():
+            return await asyncio.shield(inst._stop_task)
+        task = asyncio.create_task(self._stop_service_impl(inst, manual=manual))
+        inst._stop_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if inst._stop_task is task and task.done():
+                inst._stop_task = None
+
+    async def _stop_service_impl(self, inst: ModelInstance, *, manual: bool = True) -> dict[str, Any]:
         acc = self.get_account(inst.config.account_id)
         if manual and inst.config.schedule_enabled:
             sched = evaluate_schedule_window(inst.config)
@@ -3108,13 +3310,22 @@ class ColabServiceController:
             await self._stop_tunnel(inst)
 
             colab = self._colab_bin()
+            stop_lines: list[str] = []
+            stop_rc = 0
+            ran_cli = False
             if shutil.which(colab) or Path(colab).exists():
+                ran_cli = True
                 self.emit_log(
                     f"Terminating Colab VM session '{inst.config.session}' for '{inst.name}' (account={acc.name})...",
                     instance_id=inst.id,
                 )
-                await self._run_streaming(
-                    [colab, "stop", "-s", inst.config.session], instance_id=inst.id, inst=inst, account=acc
+                stop_rc, _ = await self._run_streaming(
+                    [colab, "stop", "-s", inst.config.session],
+                    capture_lines=stop_lines,
+                    track_proc=False,
+                    instance_id=inst.id,
+                    inst=inst,
+                    account=acc,
                 )
 
             inst.runtime.phase = "stopped"
@@ -3123,12 +3334,143 @@ class ColabServiceController:
             inst.runtime.updated_at = self._now_iso()
             self._save_state()
             self._sync_aggregate_state()
-            self.emit_log(f"Colab VM released for '{inst.name}'.", instance_id=inst.id)
+
             try:
                 await self.refresh_account(acc.id)
             except Exception:
                 pass
+
+            not_found = ran_cli and any("not found" in ln.lower() for ln in stop_lines)
+            rem_details = list(acc.runtime.sessions_detail or [])
+            rem_cnt = max(int(acc.runtime.active_assignments or 0), len(rem_details))
+
+            if not_found:
+                if rem_cnt > 0:
+                    summary = self._format_sessions_summary(rem_details) or f"{rem_cnt} active assignment(s)"
+                    rate_str = f"{acc.runtime.cu_rate:.2f}" if acc.runtime.cu_rate is not None else "--"
+                    self.emit_log(
+                        f"Local session '{inst.config.session}' was not found, but account '{acc.name}' still has {rem_cnt} active remote session(s) on Google Colab [{summary}] ({rate_str} CU/hr). Stop them in Accounts or click Stop All to halt billing.",
+                        level="warn",
+                        instance_id=inst.id,
+                    )
+                else:
+                    self.emit_log(
+                        f"Session '{inst.config.session}' was already inactive for '{inst.name}' (0 active VMs on account '{acc.name}').",
+                        instance_id=inst.id,
+                    )
+            elif stop_rc != 0 and ran_cli:
+                self.emit_log(
+                    f"Colab stop for '{inst.name}' exited with code {stop_rc}; current active VMs on account '{acc.name}': {rem_cnt}.",
+                    level="warn",
+                    instance_id=inst.id,
+                )
+            else:
+                self.emit_log(f"Colab VM released for '{inst.name}'.", instance_id=inst.id)
+                if rem_cnt > 0:
+                    summary = self._format_sessions_summary(rem_details) or f"{rem_cnt} active assignment(s)"
+                    self.emit_log(
+                        f"Note: account '{acc.name}' still has {rem_cnt} other active remote session(s) [{summary}].",
+                        level="warn",
+                        instance_id=inst.id,
+                    )
             return self.snapshot()
+
+    async def stop_account_session(
+        self,
+        account_id: str,
+        *,
+        target: str = "",
+        endpoint: str = "",
+    ) -> dict[str, Any]:
+        """Stop a single Colab session or orphaned/browser remote endpoint on an account."""
+        acc = self.get_account(account_id)
+        clean_target = (target or "").strip()
+        clean_ep = (endpoint or "").strip()
+        if not clean_target and not clean_ep:
+            raise ValueError("必须指定会话名称或远端 Endpoint ID")
+
+        # Resolve paired name/endpoint from cached session details when only one was supplied
+        matched_name = clean_target
+        matched_ep = clean_ep
+        for item in acc.runtime.sessions_detail:
+            i_name = str(item.get("name") or "").strip()
+            i_ep = str(item.get("endpoint") or "").strip()
+            if (clean_ep and i_ep == clean_ep) or (clean_target and (i_name == clean_target or i_ep == clean_target)):
+                if not matched_ep and i_ep:
+                    matched_ep = i_ep
+                if (not matched_name or matched_name == "?") and i_name and i_name != "?":
+                    matched_name = i_name
+                break
+        if not matched_ep and matched_name.startswith("m-s-"):
+            matched_ep = matched_name
+
+        # Disconnect any local model instance bound to this named session
+        for inst in list(self.instances.values()):
+            if inst.config.account_id == acc.id and matched_name and inst.config.session == matched_name:
+                await self._cancel_active_deploy(inst)
+                await self._stop_tunnel(inst)
+                inst.runtime.phase = "stopped"
+                inst.runtime.service_accepting_traffic = False
+                inst.runtime.remote_healthy = False
+                inst.runtime.active_gpu = ""
+                inst.runtime.deploy_summary = {}
+                inst.runtime.updated_at = self._now_iso()
+
+        display_target = matched_name or matched_ep
+        self.emit_log(
+            f"Terminating Colab session '{display_target}' on account '{acc.name}'...",
+            level="warn",
+        )
+
+        colab = self._colab_bin()
+        cli_lines: list[str] = []
+        cli_ok = False
+        cli_arg = matched_name if (matched_name and matched_name != "?") else matched_ep
+        if cli_arg and (shutil.which(colab) or Path(colab).exists()):
+            rc, _ = await self._run_streaming(
+                [colab, "stop", "-s", cli_arg],
+                capture_lines=cli_lines,
+                track_proc=False,
+                account=acc,
+            )
+            not_found = any("not found" in ln.lower() for ln in cli_lines)
+            cli_ok = (rc == 0) and not not_found
+
+        used_direct = False
+        if matched_ep and not cli_ok:
+            used_direct = await self._unassign_endpoint_http(acc, matched_ep)
+            if used_direct:
+                self.emit_log(
+                    f"Directly unassigned remote Colab endpoint '{matched_ep}' on account '{acc.name}' via Colab API.",
+                )
+
+        try:
+            await self.refresh_account(acc.id)
+        except Exception:
+            pass
+
+        # Double-check whether the remote endpoint is still active even after CLI exit 0
+        if matched_ep and any(str(d.get("endpoint") or "").strip() == matched_ep for d in acc.runtime.sessions_detail):
+            if await self._unassign_endpoint_http(acc, matched_ep):
+                used_direct = True
+                self.emit_log(
+                    f"Directly unassigned remaining remote Colab endpoint '{matched_ep}' on account '{acc.name}' via Colab API.",
+                )
+                try:
+                    await self.refresh_account(acc.id)
+                except Exception:
+                    pass
+
+        self._save_state()
+        self._sync_aggregate_state()
+        if cli_ok or used_direct:
+            self.emit_log(f"Colab session '{display_target}' released on account '{acc.name}'.")
+        else:
+            self.emit_log(
+                f"Could not confirm termination of session '{display_target}' on account '{acc.name}'.",
+                level="warn",
+            )
+        return self.snapshot()
 
     async def stop_all_sessions(self, account_id: str | None = None) -> dict[str, Any]:
         """Emergency kill-switch: stop ALL active Colab assignments for one account or across all accounts."""
@@ -3154,16 +3496,40 @@ class ColabServiceController:
         self._sync_aggregate_state()
 
         colab = self._colab_bin()
-        if shutil.which(colab) or Path(colab).exists():
-            for acc in target_accounts:
-                if account_id or acc.runtime.authenticated:
-                    self.emit_log(
-                        f"Emergency stop: terminating ALL active Colab sessions for account '{acc.name}' (`colab stop --all`)...",
-                        level="warn",
-                    )
-                    await self._run_streaming([colab, "stop", "--all"], account=acc)
+        has_cli = bool(shutil.which(colab) or Path(colab).exists())
+        for acc in target_accounts:
+            if not (account_id or acc.runtime.authenticated):
                 acc.runtime.sessions = []
                 acc.runtime.sessions_detail = []
+                continue
+            if has_cli:
+                self.emit_log(
+                    f"Emergency stop: terminating ALL active Colab sessions for account '{acc.name}' (`colab stop --all`)...",
+                    level="warn",
+                )
+                await self._run_streaming([colab, "stop", "--all"], track_proc=False, account=acc)
+
+            # Verify via live Colab API and directly unassign any residual/orphaned remote endpoints
+            try:
+                await self._refresh_single_account(acc)
+            except Exception:
+                pass
+            residual = [
+                str(d.get("endpoint") or "").strip()
+                for d in acc.runtime.sessions_detail
+                if str(d.get("endpoint") or "").strip()
+            ]
+            if residual:
+                self.emit_log(
+                    f"Cleaning up {len(residual)} residual remote Colab endpoint(s) on account '{acc.name}' via direct API...",
+                    level="warn",
+                )
+                for ep in residual:
+                    ok = await self._unassign_endpoint_http(acc, ep)
+                    if ok:
+                        self.emit_log(
+                            f"Directly unassigned remote Colab endpoint '{ep}' on account '{acc.name}' via Colab API.",
+                        )
 
         for inst in list(self.instances.values()):
             if inst.config.account_id not in target_ids:
@@ -3175,10 +3541,6 @@ class ColabServiceController:
 
         self._save_state()
         self._sync_aggregate_state()
-        if account_id:
-            self.emit_log(f"All Colab sessions terminated for account '{target_accounts[0].name}'.")
-        else:
-            self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
         try:
             if account_id:
                 await self.refresh_account(account_id)
@@ -3186,6 +3548,10 @@ class ColabServiceController:
                 await self.refresh_status()
         except Exception:
             pass
+        if account_id:
+            self.emit_log(f"All Colab sessions terminated for account '{target_accounts[0].name}'.")
+        else:
+            self.emit_log("All Colab sessions terminated. Billing rate is now 0.00 CU/hr.")
         return self.snapshot()
 
     async def reconnect_tunnel(self, instance_id: str | None = None) -> dict[str, Any]:

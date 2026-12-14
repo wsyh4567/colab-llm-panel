@@ -193,13 +193,143 @@ def choose_profile(hw: dict) -> dict:
     }
 
 
+def _bin_env(bin_path: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    lib_dir = str(bin_path.parent)
+    prev = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else lib_dir
+    return env
+
+
+def _detect_cuda_major() -> str:
+    import re
+
+    try:
+        out = subprocess.check_output(["nvidia-smi"], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["nvcc", "--version"], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"release\s+(\d+)\.(\d+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "12"
+
+
+def _download_official_prebuilt_llama() -> Path | None:
+    """Download official ggml-org/llama.cpp prebuilt Ubuntu CUDA release directly on Colab's 10Gbps network (~3s)."""
+    prebuilt_root = Path("/content/llama-prebuilt")
+    existing = [p for p in prebuilt_root.rglob("llama-server") if p.is_file()] if prebuilt_root.exists() else []
+    for cand in existing:
+        os.chmod(cand, 0o755)
+        chk = subprocess.run([str(cand), "--help"], env=_bin_env(cand), capture_output=True, text=True, timeout=15)
+        if chk.returncode == 0 or "llama-server" in (chk.stdout + chk.stderr).lower():
+            log(f"Reusing existing prebuilt llama-server: {cand}")
+            return cand
+
+    cuda_major = _detect_cuda_major()
+    log(f"Checking latest official ggml-org/llama.cpp CUDA prebuilt release (Colab CUDA {cuda_major}.x)...")
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
+            headers={"User-Agent": "colab-llm-panel/2.2", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            releases = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        log(f"Could not query GitHub releases ({exc}); will fall back to source compile.")
+        return None
+
+    chosen_asset = None
+    chosen_cudart = None
+    chosen_tag = ""
+    preferred_majors = [cuda_major, "12", "13"] if cuda_major not in ("12", "13") else ([cuda_major, "12"] if cuda_major == "13" else ["12", "13"])
+
+    for rel in releases:
+        tag = str(rel.get("tag_name") or "")
+        if not tag.startswith("b"):
+            continue
+        assets = rel.get("assets") or []
+        by_name = {str(a.get("name") or ""): a for a in assets}
+        for maj in preferred_majors:
+            cands = [
+                a for name, a in by_name.items()
+                if name.startswith("llama-") and f"-bin-ubuntu-cuda-{maj}." in name and name.endswith("-x64.tar.gz")
+            ]
+            if cands:
+                cands.sort(key=lambda a: a["name"], reverse=True)
+                chosen_asset = cands[0]
+                chosen_tag = tag
+                cuda_ver_suffix = chosen_asset["name"].split("-bin-ubuntu-", 1)[1]
+                for cname, ca in by_name.items():
+                    if cname.startswith("cudart-llama-") and cname.endswith(cuda_ver_suffix):
+                        chosen_cudart = ca
+                        break
+                break
+        if chosen_asset:
+            break
+
+    if not chosen_asset:
+        log("No matching official Ubuntu CUDA prebuilt asset found; falling back to source compile.")
+        return None
+
+    url = chosen_asset["browser_download_url"]
+    size_mb = round((chosen_asset.get("size") or 0) / (1024 * 1024), 1)
+    log(f"Downloading official prebuilt {chosen_asset['name']} ({size_mb} MB, tag={chosen_tag}) on Colab 10Gbps network...")
+
+    shutil.rmtree(prebuilt_root, ignore_errors=True)
+    prebuilt_root.mkdir(parents=True, exist_ok=True)
+    archive = prebuilt_root / "llama-prebuilt.tar.gz"
+    try:
+        run(["curl", "-fSL", "--retry", "3", "-o", str(archive), url], stream=False)
+        run(["tar", "-xzf", str(archive), "-C", str(prebuilt_root)], stream=False)
+        archive.unlink(missing_ok=True)
+
+        bins = [p for p in prebuilt_root.rglob("llama-server") if p.is_file()]
+        if not bins:
+            log("Prebuilt archive did not contain llama-server; falling back to source compile.")
+            return None
+        bin_path = bins[0]
+        os.chmod(bin_path, 0o755)
+
+        chk = subprocess.run([str(bin_path), "--help"], env=_bin_env(bin_path), capture_output=True, text=True, timeout=20)
+        combined = chk.stdout + chk.stderr
+        if chk.returncode != 0 and "cannot open shared object file" in combined and chosen_cudart:
+            log(f"Fetching matching CUDA runtime libs ({chosen_cudart['name']})...")
+            cudart_arc = prebuilt_root / "cudart.tar.gz"
+            run(["curl", "-fSL", "--retry", "2", "-o", str(cudart_arc), chosen_cudart["browser_download_url"]], stream=False)
+            run(["tar", "-xzf", str(cudart_arc), "-C", str(bin_path.parent)], stream=False)
+            cudart_arc.unlink(missing_ok=True)
+            chk = subprocess.run([str(bin_path), "--help"], env=_bin_env(bin_path), capture_output=True, text=True, timeout=20)
+            combined = chk.stdout + chk.stderr
+
+        if chk.returncode == 0 or "llama-server" in combined.lower():
+            log(f"Official prebuilt llama-server ready ({chosen_tag}): {bin_path}")
+            return bin_path
+        log(f"Prebuilt llama-server check failed ({combined[:300]}); falling back to source compile.")
+        return None
+    except Exception as exc:
+        log(f"Prebuilt llama-server setup failed ({exc}); falling back to source compile.")
+        return None
+
+
 def ensure_llama_server() -> Path:
     bin_path = LLAMA_DIR / "build" / "bin" / "llama-server"
     if bin_path.exists():
         log(f"Reusing existing llama-server binary: {bin_path}")
         return bin_path
 
-    # Fast path: reuse pre-compiled binary uploaded from Docker host cache (/data/bin_cache)
+    # Ultra-fast path: pull official prebuilt CUDA release directly on Colab's 10Gbps network (zero local upload, ~3s!)
+    prebuilt = _download_official_prebuilt_llama()
+    if prebuilt is not None:
+        return prebuilt
+
+    # Legacy fallback: cached binary uploaded to /content/llama-server-cached.gz
     cached_gz = Path("/content/llama-server-cached.gz")
     if cached_gz.exists() and cached_gz.stat().st_size > 1_000_000:
         import gzip
@@ -392,7 +522,7 @@ def stop_existing_server() -> None:
 
 def inspect_supported_flags(bin_path: Path) -> str:
     try:
-        res = subprocess.run([str(bin_path), "--help"], capture_output=True, text=True, timeout=15)
+        res = subprocess.run([str(bin_path), "--help"], env=_bin_env(bin_path), capture_output=True, text=True, timeout=15)
         return (res.stdout or "") + "\n" + (res.stderr or "")
     except Exception:
         return ""
@@ -465,6 +595,7 @@ def start_server(bin_path: Path, model_path: Path, mmproj_path: Path | None, pro
     log_fp = open(LOG_FILE, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
+        env=_bin_env(bin_path),
         stdout=log_fp,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -543,7 +674,10 @@ def main() -> None:
 
     if ACTION == "status":
         hw = detect_hardware()
-        bin_exists = (LLAMA_DIR / "build" / "bin" / "llama-server").exists()
+        prebuilt_root = Path("/content/llama-prebuilt")
+        bin_exists = (LLAMA_DIR / "build" / "bin" / "llama-server").exists() or (
+            prebuilt_root.exists() and any(p.is_file() for p in prebuilt_root.rglob("llama-server"))
+        )
         healthy = check_health_once()
         models = sorted(p.name for p in MODEL_DIR.glob("*.gguf")) if MODEL_DIR.exists() else []
         print("REMOTE_STATUS=" + json.dumps({
