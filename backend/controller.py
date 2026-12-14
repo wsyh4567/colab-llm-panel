@@ -1041,6 +1041,298 @@ class ColabServiceController:
             pass
         return rec
 
+    @staticmethod
+    def _infer_protocol(path: str, source: str) -> str:
+        p = (path or "").lower()
+        if source == "console_chat" or "/api/admin/chat" in p:
+            return "chat"
+        if "/messages" in p or "/anthropic/" in p:
+            return "anthropic"
+        if "/v1beta/" in p or "/gemini/" in p:
+            return "gemini"
+        return "openai"
+
+    def _filter_usage_records(
+        self,
+        *,
+        range_key: str = "7d",
+        model: str = "",
+        api_key: str = "",
+        protocol: str = "all",
+        status: str = "all",
+        stream_mode: str = "all",
+        q: str = "",
+    ) -> list[RequestMetric]:
+        now_ts = time.time()
+        range_map = {
+            "1h": 3600.0,
+            "24h": 86400.0,
+            "7d": 7 * 86400.0,
+            "30d": 30 * 86400.0,
+            "all": 0.0,
+        }
+        window = range_map.get(range_key, 7 * 86400.0)
+        cutoff = now_ts - window if window > 0 else 0.0
+        q_low = (q or "").strip().lower()
+        model_f = (model or "").strip()
+        key_f = (api_key or "").strip()
+        proto_f = (protocol or "all").strip().lower()
+        status_f = (status or "all").strip().lower()
+        stream_f = (stream_mode or "all").strip().lower()
+
+        matched: list[RequestMetric] = []
+        for r in reversed(self._metrics):
+            if cutoff > 0 and r.ts < cutoff:
+                continue
+            if model_f and r.model != model_f:
+                continue
+            if key_f and r.api_key_name != key_f:
+                continue
+            r_proto = self._infer_protocol(r.path, r.source)
+            if proto_f != "all" and r_proto != proto_f:
+                continue
+            if status_f == "2xx" and not (200 <= r.status_code < 300):
+                continue
+            elif status_f == "4xx" and not (400 <= r.status_code < 500):
+                continue
+            elif status_f == "5xx" and r.status_code < 500:
+                continue
+            elif status_f == "errors" and r.status_code < 400:
+                continue
+            if stream_f == "stream" and not r.stream:
+                continue
+            elif stream_f == "sync" and r.stream:
+                continue
+            if q_low:
+                hay = f"{r.model} {r.api_key_name} {r.path} {r.error} {r.status_code} {r_proto}".lower()
+                if q_low not in hay:
+                    continue
+            matched.append(r)
+        return matched
+
+    def get_usage_logs(
+        self,
+        *,
+        range_key: str = "7d",
+        model: str = "",
+        api_key: str = "",
+        protocol: str = "all",
+        status: str = "all",
+        stream_mode: str = "all",
+        q: str = "",
+        page: int = 1,
+        page_size: int = 20,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, Any]:
+        tz = _resolve_tz(tz_name)
+        all_recs = list(self._metrics)
+        filter_models = sorted({r.model for r in all_recs if r.model and r.model != "-"})
+        filter_keys = sorted({r.api_key_name for r in all_recs if r.api_key_name})
+
+        matched = self._filter_usage_records(
+            range_key=range_key,
+            model=model,
+            api_key=api_key,
+            protocol=protocol,
+            status=status,
+            stream_mode=stream_mode,
+            q=q,
+        )
+
+        total = len(matched)
+        err_4xx = sum(1 for r in matched if 400 <= r.status_code < 500)
+        err_5xx = sum(1 for r in matched if r.status_code >= 500)
+        errors = err_4xx + err_5xx
+        ok_count = total - errors
+        prompt_sum = sum(r.prompt_tokens for r in matched)
+        comp_sum = sum(r.completion_tokens for r in matched)
+        tok_sum = sum(r.total_tokens for r in matched)
+        dur_vals = [r.duration_ms for r in matched if r.duration_ms > 0]
+        avg_dur = round(sum(dur_vals) / len(dur_vals), 1) if dur_vals else 0.0
+        tps_vals = [
+            r.completion_tokens / (r.duration_ms / 1000.0)
+            for r in matched
+            if r.completion_tokens > 0 and r.duration_ms > 50
+        ]
+        avg_tps = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0
+
+        key_agg: dict[str, dict[str, Any]] = {}
+        model_agg: dict[str, dict[str, Any]] = {}
+        for r in matched:
+            kn = r.api_key_name or "匿名/免鉴权"
+            ka = key_agg.setdefault(
+                kn,
+                {"name": kn, "requests": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "_dur": 0.0},
+            )
+            ka["requests"] += 1
+            if r.status_code >= 400:
+                ka["errors"] += 1
+            ka["prompt_tokens"] += r.prompt_tokens
+            ka["completion_tokens"] += r.completion_tokens
+            ka["total_tokens"] += r.total_tokens
+            ka["_dur"] += r.duration_ms
+
+            mn = r.model or "unknown"
+            ma = model_agg.setdefault(
+                mn,
+                {"name": mn, "requests": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "_dur": 0.0},
+            )
+            ma["requests"] += 1
+            if r.status_code >= 400:
+                ma["errors"] += 1
+            ma["prompt_tokens"] += r.prompt_tokens
+            ma["completion_tokens"] += r.completion_tokens
+            ma["total_tokens"] += r.total_tokens
+            ma["_dur"] += r.duration_ms
+
+        def _finalize_rank(agg: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+            rows = []
+            for v in agg.values():
+                cnt = max(1, v["requests"])
+                rows.append(
+                    {
+                        "name": v["name"],
+                        "requests": v["requests"],
+                        "errors": v["errors"],
+                        "prompt_tokens": v["prompt_tokens"],
+                        "completion_tokens": v["completion_tokens"],
+                        "total_tokens": v["total_tokens"],
+                        "avg_duration_ms": round(v["_dur"] / cnt, 1),
+                        "token_share": round((v["total_tokens"] / tok_sum) * 100.0, 1) if tok_sum > 0 else 0.0,
+                    }
+                )
+            rows.sort(key=lambda x: (x["total_tokens"], x["requests"]), reverse=True)
+            return rows[:50]
+
+        safe_page_size = max(1, min(int(page_size), 200))
+        safe_page = max(1, int(page))
+        start = (safe_page - 1) * safe_page_size
+        page_slice = matched[start : start + safe_page_size]
+
+        items = []
+        for idx, r in enumerate(page_slice):
+            dt_local = datetime.fromtimestamp(r.ts, tz=tz)
+            tps = (
+                round(r.completion_tokens / (r.duration_ms / 1000.0), 1)
+                if r.completion_tokens > 0 and r.duration_ms > 50
+                else 0.0
+            )
+            items.append(
+                {
+                    "id": f"{int(r.ts * 1000)}_{start + idx}",
+                    "ts": dt_local.strftime("%Y-%m-%d %H:%M:%S"),
+                    "ts_short": dt_local.strftime("%m-%d %H:%M:%S"),
+                    "ts_epoch": r.ts,
+                    "protocol": self._infer_protocol(r.path, r.source),
+                    "model": r.model,
+                    "instance_id": r.instance_id,
+                    "api_key_name": r.api_key_name,
+                    "path": r.path,
+                    "status_code": r.status_code,
+                    "duration_ms": r.duration_ms,
+                    "prompt_tokens": r.prompt_tokens,
+                    "completion_tokens": r.completion_tokens,
+                    "total_tokens": r.total_tokens,
+                    "tps": tps,
+                    "stream": r.stream,
+                    "source": r.source,
+                    "error": r.error,
+                }
+            )
+
+        return {
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_page_size,
+            "summary": {
+                "total_requests": total,
+                "success_requests": ok_count,
+                "error_requests": errors,
+                "err_4xx": err_4xx,
+                "err_5xx": err_5xx,
+                "success_rate": round((ok_count / total) * 100.0, 1) if total > 0 else 100.0,
+                "prompt_tokens": prompt_sum,
+                "completion_tokens": comp_sum,
+                "total_tokens": tok_sum,
+                "avg_duration_ms": avg_dur,
+                "avg_tps": avg_tps,
+            },
+            "items": items,
+            "rankings": {
+                "by_key": _finalize_rank(key_agg),
+                "by_model": _finalize_rank(model_agg),
+            },
+            "filter_options": {
+                "models": filter_models,
+                "api_keys": filter_keys,
+            },
+        }
+
+    def export_usage_csv(
+        self,
+        *,
+        range_key: str = "7d",
+        model: str = "",
+        api_key: str = "",
+        protocol: str = "all",
+        status: str = "all",
+        stream_mode: str = "all",
+        q: str = "",
+        tz_name: str = "Asia/Shanghai",
+    ) -> bytes:
+        import csv
+        import io
+
+        tz = _resolve_tz(tz_name)
+        matched = self._filter_usage_records(
+            range_key=range_key,
+            model=model,
+            api_key=api_key,
+            protocol=protocol,
+            status=status,
+            stream_mode=stream_mode,
+            q=q,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Time", "Protocol", "Status", "Model", "API Key", "Endpoint",
+            "Mode", "Prompt Tokens", "Completion Tokens", "Total Tokens",
+            "Duration (ms)", "Speed (t/s)", "Error",
+        ])
+        for r in matched:
+            dt_str = datetime.fromtimestamp(r.ts, tz=tz).strftime("%Y-%m-%d %H:%M:%S")
+            tps = (
+                round(r.completion_tokens / (r.duration_ms / 1000.0), 1)
+                if r.completion_tokens > 0 and r.duration_ms > 50
+                else 0.0
+            )
+            writer.writerow([
+                dt_str,
+                self._infer_protocol(r.path, r.source),
+                r.status_code,
+                r.model,
+                r.api_key_name,
+                r.path,
+                "stream" if r.stream else "sync",
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.total_tokens,
+                r.duration_ms,
+                tps,
+                r.error,
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def clear_usage_logs(self) -> int:
+        cleared = len(self._metrics)
+        self._metrics.clear()
+        try:
+            METRICS_FILE.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        return cleared
+
     def get_dashboard_analytics(
         self,
         *,

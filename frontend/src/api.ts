@@ -41,6 +41,7 @@ export interface SessionDetail {
   hardware: string
   shape: string
   variant: string
+  orphaned?: boolean
 }
 
 export interface ScheduleStatus {
@@ -299,6 +300,81 @@ export interface DashboardAnalytics {
   recent_requests: RecentRequestItem[]
 }
 
+export interface UsageLogItem {
+  id: string
+  ts: string
+  ts_short: string
+  ts_epoch: number
+  protocol: 'openai' | 'anthropic' | 'gemini' | 'chat' | string
+  model: string
+  instance_id: string
+  api_key_name: string
+  path: string
+  status_code: number
+  duration_ms: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  tps: number
+  stream: boolean
+  source: string
+  error: string
+}
+
+export interface UsageRankingItem {
+  name: string
+  requests: number
+  errors: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  avg_duration_ms: number
+  token_share: number
+}
+
+export interface UsageLogsSummary {
+  total_requests: number
+  success_requests: number
+  error_requests: number
+  err_4xx: number
+  err_5xx: number
+  success_rate: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  avg_duration_ms: number
+  avg_tps: number
+}
+
+export interface UsageLogsResponse {
+  total: number
+  page: number
+  page_size: number
+  summary: UsageLogsSummary
+  items: UsageLogItem[]
+  rankings: {
+    by_key: UsageRankingItem[]
+    by_model: UsageRankingItem[]
+  }
+  filter_options: {
+    models: string[]
+    api_keys: string[]
+  }
+}
+
+export interface UsageQueryParams {
+  range?: string
+  model?: string
+  api_key?: string
+  protocol?: string
+  status?: string
+  stream?: string
+  q?: string
+  page?: number
+  page_size?: number
+  tz?: string
+}
+
 const TOKEN_STORAGE_KEY = 'colab_llm_admin_token'
 
 export function getSavedAdminToken(): string {
@@ -351,6 +427,40 @@ export const api = {
     request<DashboardAnalytics>(
       `/api/admin/dashboard/analytics?range=${encodeURIComponent(range)}&granularity=${encodeURIComponent(granularity)}`
     ),
+  usageLogs: (params: UsageQueryParams = {}) => {
+    const sp = new URLSearchParams()
+    if (params.range) sp.set('range', params.range)
+    if (params.model) sp.set('model', params.model)
+    if (params.api_key) sp.set('api_key', params.api_key)
+    if (params.protocol) sp.set('protocol', params.protocol)
+    if (params.status) sp.set('status', params.status)
+    if (params.stream) sp.set('stream', params.stream)
+    if (params.q) sp.set('q', params.q)
+    if (params.page) sp.set('page', String(params.page))
+    if (params.page_size) sp.set('page_size', String(params.page_size))
+    if (params.tz) sp.set('tz', params.tz)
+    return request<UsageLogsResponse>(`/api/admin/usage/logs?${sp.toString()}`)
+  },
+  exportUsageCsv: async (params: UsageQueryParams = {}): Promise<Blob> => {
+    const sp = new URLSearchParams()
+    if (params.range) sp.set('range', params.range)
+    if (params.model) sp.set('model', params.model)
+    if (params.api_key) sp.set('api_key', params.api_key)
+    if (params.protocol) sp.set('protocol', params.protocol)
+    if (params.status) sp.set('status', params.status)
+    if (params.stream) sp.set('stream', params.stream)
+    if (params.q) sp.set('q', params.q)
+    if (params.tz) sp.set('tz', params.tz)
+    const res = await fetch(`/api/admin/usage/export?${sp.toString()}`, {
+      headers: buildAuthHeaders(),
+    })
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    return await res.blob()
+  },
+  clearUsageLogs: () =>
+    request<{ cleared: number }>('/api/admin/usage/logs', { method: 'DELETE' }),
   checkGpus: (accountId?: string) =>
     request<PanelSnapshot>(
       accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/gpus/check` : '/api/admin/gpus/check',
@@ -378,6 +488,14 @@ export const api = {
     request<PanelSnapshot>(
       accountId ? `/api/admin/accounts/${encodeURIComponent(accountId)}/stop-all` : '/api/admin/sessions/stop-all',
       { method: 'POST' }
+    ),
+  stopAccountSession: (accountId: string, payload: { target?: string; endpoint?: string }) =>
+    request<PanelSnapshot>(
+      `/api/admin/accounts/${encodeURIComponent(accountId)}/sessions/stop`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     ),
 
   // Multi-account Colab management

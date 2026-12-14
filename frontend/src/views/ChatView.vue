@@ -7,7 +7,9 @@ import hljs from 'highlight.js'
 import {
   AddOutline,
   ArrowBackOutline,
+  CloseOutline,
   CopyOutline,
+  ImageOutline,
   LanguageOutline,
   MoonOutline,
   OpenOutline,
@@ -17,6 +19,7 @@ import {
   StopCircleOutline,
   SunnyOutline,
   TrashOutline,
+  WarningOutline,
 } from '@vicons/ionicons5'
 import { buildAuthHeaders } from '../api'
 import { instances, isDark, phaseMetaFor, runningInstances, toggleTheme } from '../store'
@@ -26,6 +29,7 @@ interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  images?: string[]
   reasoning?: string
   meta?: string
 }
@@ -103,10 +107,17 @@ const sessions = ref<ChatSession[]>(loadSessions())
 const activeSessionId = ref<string>(sessions.value[0].id)
 const selectedChatInstanceId = ref<string>('')
 const inputText = ref('')
+const pendingImages = ref<string[]>([])
+const isDragOver = ref(false)
+const previewImageUrl = ref<string | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 const streaming = ref(false)
 const showParams = ref(false)
 const messagesBoxRef = ref<HTMLElement | null>(null)
 let abortCtrl: AbortController | null = null
+
+const MAX_IMAGES_PER_MSG = 4
+const MAX_IMAGE_DIM = 1440
 
 const params = reactive<{
   systemPrompt: string
@@ -136,6 +147,8 @@ const activeChatInstance = computed(() => {
 })
 
 const canSend = computed(() => Boolean(activeChatInstance.value?.runtime.service_accepting_traffic))
+const hasDraftPayload = computed(() => Boolean(inputText.value.trim() || pendingImages.value.length > 0))
+const activeVisionEnabled = computed(() => Boolean(activeChatInstance.value?.config?.enable_vision))
 
 watch(
   [instances, runningInstances],
@@ -151,10 +164,23 @@ watch(
 watch(
   sessions,
   (val) => {
+    const slice = val.slice(0, 30)
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(val.slice(0, 30)))
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(slice))
     } catch {
-      // ignore
+      // Fallback: strip base64 image payloads from persisted sessions when localStorage quota is full
+      try {
+        const stripped = slice.map((s) => ({
+          ...s,
+          messages: s.messages.map((m) => ({
+            ...m,
+            images: undefined,
+          })),
+        }))
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stripped))
+      } catch {
+        // ignore
+      }
     }
   },
   { deep: true }
@@ -235,9 +261,142 @@ async function copyMessage(text: string) {
   }
 }
 
-async function sendPrompt(overrideText?: string) {
+async function compressImageFile(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error(locale.value === 'zh' ? '仅支持图片文件' : 'Only image files are supported')
+  }
+  const objectUrl = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error(locale.value === 'zh' ? '图片读取失败' : 'Failed to read image'))
+      el.src = objectUrl
+    })
+    let { naturalWidth: w, naturalHeight: h } = img
+    if (w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+      const ratio = Math.min(MAX_IMAGE_DIM / w, MAX_IMAGE_DIM / h)
+      w = Math.max(1, Math.round(w * ratio))
+      h = Math.max(1, Math.round(h * ratio))
+    }
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Canvas unavailable')
+    ctx.drawImage(img, 0, 0, w, h)
+    const keepPng = file.type === 'image/png' && file.size < 220 * 1024
+    return keepPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.85)
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
+async function addImageFiles(files: FileList | File[]) {
+  const list = Array.from(files).filter((f) => f.type.startsWith('image/'))
+  if (!list.length) return
+  const remaining = MAX_IMAGES_PER_MSG - pendingImages.value.length
+  if (remaining <= 0) {
+    message.warning(
+      locale.value === 'zh'
+        ? `单条消息最多附加 ${MAX_IMAGES_PER_MSG} 张图片`
+        : `Up to ${MAX_IMAGES_PER_MSG} images per message`
+    )
+    return
+  }
+  const batch = list.slice(0, remaining)
+  if (list.length > remaining) {
+    message.warning(
+      locale.value === 'zh'
+        ? `单条消息最多附加 ${MAX_IMAGES_PER_MSG} 张图片，已截取前 ${remaining} 张`
+        : `Max ${MAX_IMAGES_PER_MSG} images per message; kept first ${remaining}`
+    )
+  }
+  for (const file of batch) {
+    try {
+      const dataUrl = await compressImageFile(file)
+      pendingImages.value.push(dataUrl)
+    } catch (err: any) {
+      message.error(err.message || (locale.value === 'zh' ? '图片处理失败' : 'Image processing failed'))
+    }
+  }
+}
+
+function triggerFilePicker() {
+  if (streaming.value) return
+  fileInputRef.value?.click()
+}
+
+async function handleFileSelect(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files && input.files.length) {
+    await addImageFiles(input.files)
+  }
+  input.value = ''
+}
+
+async function handlePaste(e: ClipboardEvent) {
+  if (streaming.value) return
+  const items = e.clipboardData?.items
+  if (!items) return
+  const imageFiles: File[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const f = item.getAsFile()
+      if (f) imageFiles.push(f)
+    }
+  }
+  if (imageFiles.length) {
+    e.preventDefault()
+    await addImageFiles(imageFiles)
+  }
+}
+
+function handleDragOver(e: DragEvent) {
+  if (streaming.value) return
+  if (e.dataTransfer?.types.includes('Files')) {
+    e.preventDefault()
+    isDragOver.value = true
+  }
+}
+
+function handleDragLeave() {
+  isDragOver.value = false
+}
+
+async function handleDrop(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+  if (streaming.value) return
+  if (e.dataTransfer?.files?.length) {
+    await addImageFiles(e.dataTransfer.files)
+  }
+}
+
+function removePendingImage(index: number) {
+  pendingImages.value.splice(index, 1)
+}
+
+function serializeMessageContent(m: ChatMessage): string | Array<Record<string, any>> {
+  if (m.role === 'user' && m.images && m.images.length > 0) {
+    const parts: Array<Record<string, any>> = []
+    if (m.content.trim()) {
+      parts.push({ type: 'text', text: m.content })
+    }
+    for (const url of m.images) {
+      parts.push({ type: 'image_url', image_url: { url } })
+    }
+    return parts
+  }
+  return m.content
+}
+
+async function sendPrompt(overrideText?: string, overrideImages?: string[]) {
+  const isRetry = overrideText !== undefined
   const prompt = (overrideText ?? inputText.value).trim()
-  if (!prompt || streaming.value) return
+  const attachedImages = isRetry ? (overrideImages || []) : [...pendingImages.value]
+  if ((!prompt && !attachedImages.length) || streaming.value) return
   const target = activeChatInstance.value
   if (!target || !target.runtime.service_accepting_traffic) {
     message.warning(
@@ -250,16 +409,20 @@ async function sendPrompt(overrideText?: string) {
 
   const sess = activeSession.value
   if (!sess.messages.length) {
-    sess.title = prompt.slice(0, 22) + (prompt.length > 22 ? '…' : '')
+    const fallbackTitle = locale.value === 'zh' ? '[图片对话]' : '[Image Chat]'
+    const titleSeed = prompt || fallbackTitle
+    sess.title = titleSeed.slice(0, 22) + (titleSeed.length > 22 ? '…' : '')
   }
 
-  if (overrideText === undefined) {
+  if (!isRetry) {
     sess.messages.push({
       id: `m_${Date.now()}_u`,
       role: 'user',
       content: prompt,
+      images: attachedImages.length ? attachedImages : undefined,
     })
     inputText.value = ''
+    pendingImages.value = []
   }
 
   const assistantMsg: ChatMessage = reactive({
@@ -272,13 +435,13 @@ async function sendPrompt(overrideText?: string) {
   sess.messages.push(assistantMsg)
   await scrollToBottom()
 
-  const apiMessages: Array<{ role: string; content: string }> = []
+  const apiMessages: Array<{ role: string; content: string | Array<Record<string, any>> }> = []
   if (params.systemPrompt.trim()) {
     apiMessages.push({ role: 'system', content: params.systemPrompt.trim() })
   }
   for (const m of sess.messages.slice(0, -1)) {
-    if (m.content.trim()) {
-      apiMessages.push({ role: m.role, content: m.content })
+    if (m.content.trim() || (m.images && m.images.length)) {
+      apiMessages.push({ role: m.role, content: serializeMessageContent(m) })
     }
   }
 
@@ -398,7 +561,7 @@ async function handleRegenerate() {
   }
   const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
   if (lastUser) {
-    await sendPrompt(lastUser.content)
+    await sendPrompt(lastUser.content, lastUser.images)
   }
 }
 
@@ -536,7 +699,17 @@ onBeforeUnmount(() => {
         >
           <div class="msg-bubble" :class="msg.role">
             <template v-if="msg.role === 'user'">
-              <div style="white-space: pre-wrap">{{ msg.content }}</div>
+              <div v-if="msg.images?.length" class="msg-images">
+                <img
+                  v-for="(src, idx) in msg.images"
+                  :key="idx"
+                  :src="src"
+                  class="msg-image-thumb"
+                  alt="attachment"
+                  @click="previewImageUrl = src"
+                />
+              </div>
+              <div v-if="msg.content" style="white-space: pre-wrap">{{ msg.content }}</div>
             </template>
 
             <template v-else>
@@ -576,7 +749,42 @@ onBeforeUnmount(() => {
 
       <!-- Floating Capsule Composer -->
       <footer class="chat-composer">
-        <div class="composer-capsule">
+        <div
+          class="composer-capsule"
+          :class="{ 'drag-over': isDragOver }"
+          @dragover="handleDragOver"
+          @dragleave="handleDragLeave"
+          @drop="handleDrop"
+          @paste="handlePaste"
+        >
+          <input
+            ref="fileInputRef"
+            type="file"
+            accept="image/*"
+            multiple
+            style="display: none"
+            @change="handleFileSelect"
+          />
+
+          <!-- Pending Image Attachments Bar -->
+          <div v-if="pendingImages.length" class="composer-attachments">
+            <div v-for="(src, idx) in pendingImages" :key="idx" class="attach-item">
+              <img :src="src" class="attach-thumb" alt="preview" @click="previewImageUrl = src" />
+              <button
+                type="button"
+                class="attach-remove"
+                :title="locale === 'zh' ? '移除图片' : 'Remove image'"
+                @click="removePendingImage(idx)"
+              >
+                <n-icon :size="12"><CloseOutline /></n-icon>
+              </button>
+            </div>
+            <div v-if="activeChatInstance && !activeVisionEnabled" class="vision-warn-chip">
+              <n-icon :size="13"><WarningOutline /></n-icon>
+              <span>{{ t('chat.visionWarn') }}</span>
+            </div>
+          </div>
+
           <n-input
             v-model:value="inputText"
             type="textarea"
@@ -587,10 +795,26 @@ onBeforeUnmount(() => {
             @keydown="handleKeydown"
           />
           <div class="composer-actions">
-            <span class="composer-meta mono">
-              {{ activeChatInstance ? activeChatInstance.model_alias : t('chat.noRunningModel') }} ·
-              max_tokens {{ params.maxTokens }} · T={{ params.temperature }}
-            </span>
+            <div class="composer-left-tools">
+              <button
+                type="button"
+                class="attach-btn"
+                :disabled="streaming || pendingImages.length >= MAX_IMAGES_PER_MSG"
+                :title="t('chat.addImageTip')"
+                @click="triggerFilePicker"
+              >
+                <n-icon :size="15"><ImageOutline /></n-icon>
+                <span>{{ t('chat.addImage') }}</span>
+                <span v-if="pendingImages.length" class="attach-count tabular">
+                  {{ pendingImages.length }}/{{ MAX_IMAGES_PER_MSG }}
+                </span>
+              </button>
+              <span v-if="activeVisionEnabled" class="vision-badge">mmproj</span>
+              <span class="composer-meta mono">
+                {{ activeChatInstance ? activeChatInstance.model_alias : t('chat.noRunningModel') }} ·
+                max_tokens {{ params.maxTokens }} · T={{ params.temperature }}
+              </span>
+            </div>
             <n-button v-if="streaming" size="small" type="error" @click="stopGenerating">
               <template #icon><n-icon><StopCircleOutline /></n-icon></template>
               {{ t('chat.stop') }}
@@ -599,7 +823,7 @@ onBeforeUnmount(() => {
               v-else
               size="small"
               type="primary"
-              :disabled="!inputText.trim() || !canSend"
+              :disabled="!hasDraftPayload || !canSend"
               @click="sendPrompt()"
             >
               <template #icon><n-icon><SendOutline /></n-icon></template>
@@ -609,6 +833,19 @@ onBeforeUnmount(() => {
         </div>
       </footer>
     </section>
+
+    <!-- Image Lightbox Preview Modal -->
+    <n-modal
+      :show="Boolean(previewImageUrl)"
+      preset="card"
+      :title="locale === 'zh' ? '图片预览' : 'Image Preview'"
+      style="max-width: 860px; width: 92vw"
+      @update:show="(v: boolean) => { if (!v) previewImageUrl = null }"
+    >
+      <div v-if="previewImageUrl" class="lightbox-body">
+        <img :src="previewImageUrl" class="lightbox-img" alt="preview" />
+      </div>
+    </n-modal>
 
     <!-- Parameters Drawer -->
     <n-drawer v-model:show="showParams" :width="360" placement="right">
@@ -848,6 +1085,74 @@ onBeforeUnmount(() => {
   border-color: var(--accent-primary);
 }
 
+.composer-capsule.drag-over {
+  border-color: var(--accent-brand);
+  border-style: dashed;
+  background: var(--accent-brand-soft);
+}
+
+.composer-attachments {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 4px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.attach-item {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.attach-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+
+.attach-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(9, 9, 11, 0.72);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.14s ease;
+}
+
+.attach-remove:hover {
+  background: #ef4444;
+}
+
+.vision-warn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--status-warn-soft);
+  color: var(--status-warn);
+  line-height: 1.4;
+}
+
 .composer-actions {
   display: flex;
   align-items: center;
@@ -857,8 +1162,97 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-hairline);
 }
 
+.composer-left-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.attach-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.attach-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.attach-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.attach-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  color: var(--accent-primary-text);
+}
+
+.vision-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--status-ok-soft);
+  color: var(--status-ok);
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
 .composer-meta {
   font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.msg-image-thumb {
+  max-width: 180px;
+  max-height: 150px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  cursor: zoom-in;
+  display: block;
+}
+
+.lightbox-body {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  max-height: 74vh;
+  overflow: auto;
+}
+
+.lightbox-img {
+  max-width: 100%;
+  max-height: 70vh;
+  border-radius: 8px;
+  object-fit: contain;
 }
 </style>

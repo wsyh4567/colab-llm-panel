@@ -26,6 +26,7 @@ import {
   applySnapshot,
   authenticatedAccounts,
   busy,
+  fetchStatus,
   getAccountById,
   instances,
   isInstanceBusy,
@@ -125,30 +126,43 @@ onBeforeUnmount(() => {
 })
 
 async function quickAction(inst: ModelInstance, action: 'deploy' | 'start' | 'stop') {
+  if (action === 'stop') {
+    dialog.warning({
+      title: locale.value === 'zh' ? `释放「${inst.name}」GPU？` : `Release GPU for "${inst.name}"?`,
+      content:
+        locale.value === 'zh'
+          ? `将终止 Colab 会话 ${inst.config.session} 并停止计费（0 CU/时）。`
+          : `Stops Colab session ${inst.config.session} and halts billing.`,
+      positiveText: t('common.confirm'),
+      negativeText: t('common.cancel'),
+      onPositiveClick: async () => {
+        if (busy.value) return
+        busy.value = true
+        try {
+          applySnapshot(await api.stopInstance(inst.id), false)
+          message.success(locale.value === 'zh' ? '已释放云端 GPU' : 'GPU released')
+        } catch (err: any) {
+          message.error(err.message || 'Action failed')
+        } finally {
+          busy.value = false
+        }
+      },
+    })
+    return
+  }
+
   busy.value = true
   try {
     if (action === 'deploy') {
-      applySnapshot(await api.deployInstance(inst.id, false), false)
+      await api.deployInstance(inst.id, { recreate_vm: false })
+      await fetchStatus(false, false)
       message.info(
         locale.value === 'zh' ? `已触发「${inst.name}」部署，可在实时终端查看进度` : `Deploying ${inst.name}...`
       )
     } else if (action === 'start') {
-      applySnapshot(await api.startInstance(inst.id), false)
+      await api.startInstance(inst.id)
+      await fetchStatus(false, false)
       message.info(locale.value === 'zh' ? `正在启动「${inst.name}」...` : `Starting ${inst.name}...`)
-    } else if (action === 'stop') {
-      dialog.warning({
-        title: locale.value === 'zh' ? `释放「${inst.name}」GPU？` : `Release GPU for "${inst.name}"?`,
-        content:
-          locale.value === 'zh'
-            ? `将终止 Colab 会话 ${inst.config.session} 并停止计费（0 CU/时）。`
-            : `Stops Colab session ${inst.config.session} and halts billing.`,
-        positiveText: t('common.confirm'),
-        negativeText: t('common.cancel'),
-        onPositiveClick: async () => {
-          applySnapshot(await api.stopInstance(inst.id), false)
-          message.success(locale.value === 'zh' ? '已释放云端 GPU' : 'GPU released')
-        },
-      })
     }
   } catch (err: any) {
     message.error(err.message || 'Action failed')
@@ -606,8 +620,8 @@ const recentColumns = computed<DataTableColumns<RecentRequestItem>>(() => [
           </div>
         </div>
 
-        <button class="text-link-btn" @click="router.push({ name: 'logs' })">
-          <span>{{ locale === 'zh' ? '打开实时终端' : 'Live Terminal' }}</span>
+        <button class="text-link-btn" @click="router.push({ name: 'usage' })">
+          <span>{{ locale === 'zh' ? '查看全部使用记录' : 'All Usage Logs' }}</span>
           <n-icon :size="13"><ArrowForwardOutline /></n-icon>
         </button>
       </div>

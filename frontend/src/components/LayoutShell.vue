@@ -14,6 +14,7 @@ import {
   MoonOutline,
   OpenOutline,
   PeopleOutline,
+  ReceiptOutline,
   RefreshOutline,
   SpeedometerOutline,
   SunnyOutline,
@@ -99,6 +100,11 @@ const primaryNav = computed<NavItem[]>(() => {
       badge: requireApiKey.value ? `${enabledKeysCount.value} Key` : zh ? '开放' : 'Open',
       badgeTone: requireApiKey.value ? 'ok' : 'neutral',
     },
+    {
+      key: 'usage',
+      label: zh ? '使用记录' : 'Usage Logs',
+      icon: ReceiptOutline,
+    },
   ]
 })
 
@@ -142,8 +148,14 @@ const pageMeta = computed(() => {
     keys: {
       title: zh ? 'API 网关' : 'API Gateway & Keys',
       subtitle: zh
-        ? 'OpenAI 兼容网关鉴权策略、API 密钥生命周期管理与接入示例'
-        : 'OpenAI-compatible auth policies, API keys & SDK integration snippets',
+        ? 'OpenAI / Anthropic / Gemini 统一鉴权策略、API 密钥管理与接入示例'
+        : 'OpenAI / Anthropic / Gemini auth policies, API keys & SDK integration',
+    },
+    usage: {
+      title: zh ? '使用记录' : 'Usage Logs',
+      subtitle: zh
+        ? '按时间、协议、模型与 API 密钥筛选调用明细，支持异常排查、排行统计与 CSV 导出'
+        : 'Filter request logs by time, protocol, model & API key with rankings and CSV export',
     },
     logs: {
       title: zh ? '实时终端' : 'Logs & Telemetry',

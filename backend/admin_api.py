@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -60,6 +60,11 @@ class AccountUpdatePayload(BaseModel):
     email: str | None = None
     note: str | None = None
     set_default: bool | None = None
+
+
+class StopSessionPayload(BaseModel):
+    target: str = ""
+    endpoint: str = ""
 
 
 class ConfigPatchPayload(BaseModel):
@@ -172,6 +177,67 @@ async def get_dashboard_analytics(
     tz: str = Query(default="Asia/Shanghai"),
 ):
     return controller.get_dashboard_analytics(range_key=range, granularity=granularity, tz_name=tz)
+
+
+@admin_app.get("/api/admin/usage/logs", dependencies=[Depends(verify_admin)])
+async def get_usage_logs(
+    range: str = Query(default="7d"),
+    model: str = Query(default=""),
+    api_key: str = Query(default=""),
+    protocol: str = Query(default="all"),
+    status: str = Query(default="all"),
+    stream: str = Query(default="all"),
+    q: str = Query(default=""),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    tz: str = Query(default="Asia/Shanghai"),
+):
+    return controller.get_usage_logs(
+        range_key=range,
+        model=model,
+        api_key=api_key,
+        protocol=protocol,
+        status=status,
+        stream_mode=stream,
+        q=q,
+        page=page,
+        page_size=page_size,
+        tz_name=tz,
+    )
+
+
+@admin_app.get("/api/admin/usage/export", dependencies=[Depends(verify_admin)])
+async def export_usage_logs(
+    range: str = Query(default="7d"),
+    model: str = Query(default=""),
+    api_key: str = Query(default=""),
+    protocol: str = Query(default="all"),
+    status: str = Query(default="all"),
+    stream: str = Query(default="all"),
+    q: str = Query(default=""),
+    tz: str = Query(default="Asia/Shanghai"),
+):
+    csv_bytes = controller.export_usage_csv(
+        range_key=range,
+        model=model,
+        api_key=api_key,
+        protocol=protocol,
+        status=status,
+        stream_mode=stream,
+        q=q,
+        tz_name=tz,
+    )
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="colab-llm-usage.csv"'},
+    )
+
+
+@admin_app.delete("/api/admin/usage/logs", dependencies=[Depends(verify_admin)])
+async def clear_usage_logs():
+    cleared = controller.clear_usage_logs()
+    return {"cleared": cleared}
 
 
 @admin_app.post("/api/admin/gpus/check", dependencies=[Depends(verify_admin)])
@@ -326,6 +392,20 @@ async def account_stop_all(account_id: str):
         return await controller.stop_all_sessions(account_id=account_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@admin_app.post("/api/admin/accounts/{account_id}/sessions/stop", dependencies=[Depends(verify_admin)])
+async def account_stop_session(account_id: str, payload: StopSessionPayload):
+    try:
+        return await controller.stop_account_session(
+            account_id=account_id,
+            target=payload.target,
+            endpoint=payload.endpoint,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ------------------------------------------------------------------
