@@ -790,6 +790,10 @@ async def stream_chat(req: StreamChatRequest):
     except HTTPException:
         raise
     except Exception as exc:
+        err_detail = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
+        hint = ""
+        if not inst.runtime.remote_healthy or not inst.runtime.active_gpu:
+            hint = "（远端 llama-server 未响应或 Colab GPU 运行时已到期/被回收，请释放 GPU 后重新部署）"
         controller.record_request_metric(
             model=inst.model_alias,
             instance_id=inst.id,
@@ -798,9 +802,9 @@ async def stream_chat(req: StreamChatRequest):
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             stream=True,
             source="console_chat",
-            error=str(exc),
+            error=err_detail,
         )
-        raise HTTPException(status_code=502, detail=f"连接推理隧道失败: {exc}")
+        raise HTTPException(status_code=502, detail=f"连接推理隧道失败: {err_detail}{hint}")
 
     async def _gen():
         prompt_toks = 0

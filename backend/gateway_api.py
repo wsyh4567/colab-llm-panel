@@ -764,6 +764,7 @@ async def proxy_openai_v1(path: str, request: Request):
         )
         upstream_resp = await client.send(req, stream=True)
     except httpx.RequestError as exc:
+        err_detail = f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
         controller.record_request_metric(
             model=target_inst.model_alias,
             instance_id=target_inst.id,
@@ -772,12 +773,12 @@ async def proxy_openai_v1(path: str, request: Request):
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             api_key=key_record,
             stream=is_stream_req,
-            error=str(exc),
+            error=err_detail,
         )
         return _error_response(
             "openai",
             502,
-            f"Failed to reach Colab inference tunnel for '{target_inst.model_alias}': {exc}",
+            f"Failed to reach Colab inference tunnel for '{target_inst.model_alias}': {err_detail}",
             "upstream_connection_error",
         )
 

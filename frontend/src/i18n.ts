@@ -761,6 +761,10 @@ const LOG_ZH_RULES: Array<[RegExp, string | ((...args: string[]) => string)]> = 
     '「$1」的 SSH 隧道已断开（退出码 $2），$3 秒后自动重连...',
   ],
   [
+    /^Colab GPU runtime '([^']+)' for '([^']+)' expired \(([^)]+)\); stopping SSH auto-reconnect to avoid billing an empty CPU VM\.$/,
+    '模型「$2」的 Colab GPU 会话「$1」已到期或被回收（$3），已停止 SSH 自动重连以避免空跑 CPU 计费，请释放后重新部署。',
+  ],
+  [
     /^Model '([^']+)' \(model=([^)]+)\) is LIVE on OpenAI API Gateway!$/,
     '模型「$1」（对外 model=$2）已在 OpenAI API 网关上线就绪！',
   ],

@@ -2654,7 +2654,14 @@ class ColabServiceController:
             if inst.config.account_id == acc.id:
                 sess_info = by_session.get(inst.config.session)
                 inst.runtime.active_gpu = sess_info["hardware"] if sess_info else ""
-                if inst.runtime.tunnel_connected:
+                wants_gpu = (inst.config.gpu or "").strip().upper() not in ("", "CPU", "NONE")
+                if inst.runtime.phase == "running" and sess_info and wants_gpu and not sess_info.get("hardware"):
+                    inst.runtime.remote_healthy = False
+                    inst.runtime.last_error = (
+                        f"Colab 会话 '{inst.config.session}' 已降级为无 GPU 的 CPU 实例"
+                        f"（原 GPU={inst.config.gpu} 可能已达 12 小时运行时上限被回收），请释放后重新部署。"
+                    )
+                elif inst.runtime.tunnel_connected:
                     inst.runtime.remote_healthy = await self._probe_tunnel_health(inst)
 
         acc.runtime.updated_at = self._now_iso()
@@ -4101,10 +4108,46 @@ class ColabServiceController:
         acc = self.get_account(inst.config.account_id)
         key_path = self._ensure_ssh_key(acc)
         ctrl_sock = self._ssh_control_path(inst)
+        attempt = 0
         while True:
             acc = self.get_account(inst.config.account_id)
             key_path = self._ensure_ssh_key(acc)
             session = inst.config.session
+            # Before reconnecting after a disconnect, verify the remote GPU session still exists
+            # so `colab ssh --force` never silently spawns an empty CPU-only VM!
+            if attempt > 0:
+                try:
+                    await self._refresh_single_account(acc)
+                    sess_info = next(
+                        (d for d in (acc.runtime.sessions_detail or []) if d.get("name") == session),
+                        None,
+                    )
+                    wants_gpu = (inst.config.gpu or "").strip().upper() not in ("", "CPU", "NONE")
+                    if sess_info is None or (wants_gpu and not str(sess_info.get("hardware") or "").strip()):
+                        reason = (
+                            "downgraded to empty CPU runtime"
+                            if sess_info is not None
+                            else "no longer exists on Google Colab"
+                        )
+                        inst.runtime.tunnel_connected = False
+                        inst.runtime.remote_healthy = False
+                        inst.runtime.service_accepting_traffic = False
+                        inst.runtime.phase = "error"
+                        inst.runtime.last_error = (
+                            f"Colab GPU runtime '{session}' expired ({reason}); "
+                            f"release and re-deploy to allocate a fresh {inst.config.gpu}."
+                        )
+                        inst.runtime.updated_at = self._now_iso()
+                        self._sync_aggregate_state()
+                        self.emit_log(
+                            f"Colab GPU runtime '{session}' for '{inst.name}' expired ({reason}); stopping SSH auto-reconnect to avoid billing an empty CPU VM.",
+                            level="error",
+                            instance_id=inst.id,
+                        )
+                        return
+                except Exception:
+                    pass
+            attempt += 1
             local_port = inst.tunnel_port
             colab_exec = Path(colab).as_posix() if os.name == "nt" else colab
             proxy_cmd = f'"{colab_exec}" ssh --proxy-mode --force -s {session}'
